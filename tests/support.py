@@ -76,6 +76,16 @@ def error_response(
     )
 
 
+def bad_gzip_response(status_code: int = 200) -> httpx.Response:
+    """A response whose body raises httpx.DecodingError only when read."""
+
+    return httpx.Response(
+        status_code,
+        headers={"Content-Encoding": "gzip", "Content-Type": "application/json"},
+        stream=httpx.ByteStream(b"not-gzip"),
+    )
+
+
 def request_json(request: httpx.Request) -> Any:
     return json.loads(request.content.decode("utf-8"))
 

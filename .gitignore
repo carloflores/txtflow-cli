@@ -17,6 +17,15 @@ dist/
 .coverage
 htmlcov/
 
+# Local MCP client configs (may contain API keys; keep real configs untracked/outside the repo)
+.mcp.json
+mcp.json
+.mcp/
+.cursor/
+.claude/settings.local.json
+.windsurf/
+.continue/
+
 # Editors and OS
 .DS_Store
 .idea/

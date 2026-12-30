@@ -64,6 +64,18 @@ class RetryExhaustedError(ApiError):
         self.attempts = attempts
 
 
+class IdempotencyConflictError(ApiError):
+    """A replay (HTTP 200) returned a message that does not match this request."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This idempotency key was already used for a different message. "
+            "No new SMS was sent; do not reuse this key.",
+            status_code=409,
+            code="idempotency_key_mismatch",
+        )
+
+
 class RequestTimeoutError(TxtFlowError):
     """A request timed out after all bounded attempts."""
 
@@ -73,7 +85,7 @@ class RequestTimeoutError(TxtFlowError):
 
 
 class NetworkError(TxtFlowError):
-    """The connection failed before any HTTP response was received."""
+    """The connection failed or was interrupted without a usable HTTP response."""
 
 
 class ResponseError(TxtFlowError):

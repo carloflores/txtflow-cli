@@ -2,16 +2,63 @@
 
 from __future__ import annotations
 
+import ipaddress
+import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
+
+import httpx
 
 from .errors import ConfigError
 
 ENV_BASE_URL = "TXTFLOW_BASE_URL"
 ENV_API_KEY = "TXTFLOW_API_KEY"
+ENV_READ_ONLY = "TXTFLOW_READ_ONLY"
+ENV_ALLOW_INSECURE_HTTP = "TXTFLOW_ALLOW_INSECURE_HTTP"
 DEFAULT_TIMEOUT_SECONDS = 15.0
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"", "0", "false", "no", "off"})
+_HOSTNAME_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def parse_read_only(value: object) -> bool:
+    """Parse ``TXTFLOW_READ_ONLY``: truthy values disable real sends."""
+
+    if value is None:
+        return False
+    if not isinstance(value, str):
+        raise ConfigError(
+            "TXTFLOW_READ_ONLY must be one of 1, true, yes, on, 0, false, no, off, or empty."
+        )
+    flag = value.strip().lower()
+    if flag in _TRUTHY:
+        return True
+    if flag in _FALSY:
+        return False
+    raise ConfigError(
+        "TXTFLOW_READ_ONLY must be one of 1, true, yes, on, 0, false, no, off, or empty."
+    )
+
+
+def _validate_hostname(host: str) -> None:
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError as exc:
+            raise ConfigError(
+                "TXTFLOW_BASE_URL must include a valid hostname or IP address."
+            ) from exc
+        return
+    candidate = host[:-1] if host.endswith(".") else host
+    if not candidate or len(candidate) > 253:
+        raise ConfigError("TXTFLOW_BASE_URL must include a valid hostname or IP address.")
+    if any(not _HOSTNAME_LABEL.match(label) for label in candidate.split(".")):
+        raise ConfigError("TXTFLOW_BASE_URL must include a valid hostname or IP address.")
 
 
 @dataclass(frozen=True)
@@ -25,6 +72,8 @@ class TxtFlowConfig:
     base_url: str
     api_key: str = field(repr=False)
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    read_only: bool = False
+    allow_insecure_http: bool = False
 
     def __post_init__(self) -> None:
         base_url = self.base_url.strip() if isinstance(self.base_url, str) else ""
@@ -35,14 +84,49 @@ class TxtFlowConfig:
         if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in base_url):
             raise ConfigError("TXTFLOW_BASE_URL must not contain whitespace or control characters.")
 
-        parts = urlsplit(base_url)
+        try:
+            parts = urlsplit(base_url)
+        except ValueError as exc:
+            raise ConfigError(
+                "TXTFLOW_BASE_URL is not a valid URL. Check the scheme, host, IPv6 brackets, "
+                "and port."
+            ) from exc
         if parts.scheme not in {"http", "https"} or not parts.netloc:
             raise ConfigError("TXTFLOW_BASE_URL must be an http:// or https:// URL.")
         if parts.username is not None or parts.password is not None:
             raise ConfigError("TXTFLOW_BASE_URL must not include credentials.")
         if parts.query or parts.fragment:
             raise ConfigError("TXTFLOW_BASE_URL must not include a query string or fragment.")
+        try:
+            host = parts.hostname
+            port = parts.port
+        except ValueError as exc:
+            raise ConfigError(
+                "TXTFLOW_BASE_URL has an invalid port or host. Check that the port is a "
+                "number from 1 to 65535 and IPv6 addresses use brackets."
+            ) from exc
+        if not host:
+            raise ConfigError("TXTFLOW_BASE_URL must include a valid hostname or IP address.")
+        _validate_hostname(host)
+        if port is not None and not (1 <= port <= 65535):
+            raise ConfigError("TXTFLOW_BASE_URL port must be between 1 and 65535.")
         base_url = base_url.rstrip("/")
+        try:
+            httpx.URL(base_url)
+        except (httpx.InvalidURL, ValueError, TypeError) as exc:
+            raise ConfigError("TXTFLOW_BASE_URL is not a valid URL.") from exc
+
+        if not isinstance(self.allow_insecure_http, bool):
+            raise ConfigError("allow_insecure_http must be true or false.")
+        if (
+            parts.scheme == "http"
+            and host.lower() not in LOOPBACK_HOSTS
+            and not self.allow_insecure_http
+        ):
+            raise ConfigError(
+                "TXTFLOW_BASE_URL uses plain http:// for a non-loopback host. Use https://, "
+                "or set TXTFLOW_ALLOW_INSECURE_HTTP=1 only for trusted local development."
+            )
 
         api_key = self.api_key.strip() if isinstance(self.api_key, str) else ""
         if not api_key:
@@ -55,8 +139,16 @@ class TxtFlowConfig:
             )
 
         timeout = self.timeout_seconds
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
-            raise ConfigError("timeout_seconds must be greater than zero.")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(float(timeout))
+            or float(timeout) <= 0
+        ):
+            raise ConfigError("timeout_seconds must be a finite number greater than zero.")
+
+        if not isinstance(self.read_only, bool):
+            raise ConfigError("read_only must be true or false.")
 
         object.__setattr__(self, "base_url", base_url)
         object.__setattr__(self, "api_key", api_key)
@@ -64,7 +156,7 @@ class TxtFlowConfig:
 
 
 def load_config(env: Mapping[str, str] | None = None) -> TxtFlowConfig:
-    """Load and validate ``TXTFLOW_BASE_URL`` and ``TXTFLOW_API_KEY``."""
+    """Load and validate the TXTFLOW_* environment configuration."""
 
     source = os.environ if env is None else env
     base_url = (source.get(ENV_BASE_URL) or "").strip()
@@ -80,4 +172,12 @@ def load_config(env: Mapping[str, str] | None = None) -> TxtFlowConfig:
             "(see .env.example)."
         )
 
-    return TxtFlowConfig(base_url=base_url, api_key=api_key)
+    read_only = parse_read_only(source.get(ENV_READ_ONLY))
+    allow_insecure_http = (source.get(ENV_ALLOW_INSECURE_HTTP) or "").strip() == "1"
+
+    return TxtFlowConfig(
+        base_url=base_url,
+        api_key=api_key,
+        read_only=read_only,
+        allow_insecure_http=allow_insecure_http,
+    )

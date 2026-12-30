@@ -17,6 +17,8 @@ from txtflow_cli.validation import (
     validate_message_id,
     validate_metadata,
     validate_positive_seconds,
+    validate_wait_interval,
+    validate_wait_timeout,
 )
 
 
@@ -65,11 +67,115 @@ class TestConfig:
             "https://txtflow.test?x=1",
             "https://txtflow.test#frag",
             "https://txt flow.test",
+            "http://[::1",
+            "https://127.0.0.1:bad",
+            "https://example.com:abc",
+            "https://example.com:0",
+            "https://example.com:65536",
+            "https://bad_host.test",
+            "https://-bad.test",
         ],
     )
     def test_invalid_base_urls_rejected(self, base_url: str) -> None:
         with pytest.raises(ConfigError):
             TxtFlowConfig(base_url=base_url, api_key=API_KEY)
+        with pytest.raises(ConfigError):
+            load_config({"TXTFLOW_BASE_URL": base_url, "TXTFLOW_API_KEY": API_KEY})
+
+    @pytest.mark.parametrize(
+        "base_url",
+        [
+            "http://txtflow.test",
+            "http://example.com:8080",
+            "http://192.168.1.20:8000",
+        ],
+    )
+    def test_remote_plain_http_rejected_without_override(self, base_url: str) -> None:
+        with pytest.raises(ConfigError) as excinfo:
+            load_config(
+                {
+                    "TXTFLOW_BASE_URL": base_url,
+                    "TXTFLOW_API_KEY": API_KEY,
+                }
+            )
+        assert "TXTFLOW_ALLOW_INSECURE_HTTP" in str(excinfo.value)
+
+    def test_remote_plain_http_allowed_only_with_explicit_override(self) -> None:
+        config = load_config(
+            {
+                "TXTFLOW_BASE_URL": "http://txtflow.test",
+                "TXTFLOW_API_KEY": API_KEY,
+                "TXTFLOW_ALLOW_INSECURE_HTTP": "1",
+            }
+        )
+        assert config.base_url == "http://txtflow.test"
+        assert config.allow_insecure_http is True
+
+        config_direct = TxtFlowConfig(
+            base_url="http://txtflow.test",
+            api_key=API_KEY,
+            allow_insecure_http=True,
+        )
+        assert config_direct.allow_insecure_http is True
+
+        for value in ("0", "true", "", "yes"):
+            with pytest.raises(ConfigError):
+                load_config(
+                    {
+                        "TXTFLOW_BASE_URL": "http://txtflow.test",
+                        "TXTFLOW_API_KEY": API_KEY,
+                        "TXTFLOW_ALLOW_INSECURE_HTTP": value,
+                    }
+                )
+
+    @pytest.mark.parametrize(
+        "base_url",
+        [
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+            "http://[::1]:8000",
+            "http://LOCALHOST:8000/",
+        ],
+    )
+    def test_loopback_plain_http_allowed(self, base_url: str) -> None:
+        config = load_config({"TXTFLOW_BASE_URL": base_url, "TXTFLOW_API_KEY": API_KEY})
+        assert config.base_url == base_url.rstrip("/")
+
+    @pytest.mark.parametrize("value", ["1", "true", "TRUE", " yes ", "on"])
+    def test_read_only_truthy_values(self, value: str) -> None:
+        config = load_config(
+            {
+                "TXTFLOW_BASE_URL": BASE_URL,
+                "TXTFLOW_API_KEY": API_KEY,
+                "TXTFLOW_READ_ONLY": value,
+            }
+        )
+        assert config.read_only is True
+
+    @pytest.mark.parametrize("value", ["", "0", "false", "no", "OFF", "  "])
+    def test_read_only_falsy_values(self, value: str) -> None:
+        config = load_config(
+            {
+                "TXTFLOW_BASE_URL": BASE_URL,
+                "TXTFLOW_API_KEY": API_KEY,
+                "TXTFLOW_READ_ONLY": value,
+            }
+        )
+        assert config.read_only is False
+
+    def test_read_only_defaults_false_and_invalid_value_rejected(self) -> None:
+        assert (
+            load_config({"TXTFLOW_BASE_URL": BASE_URL, "TXTFLOW_API_KEY": API_KEY}).read_only
+            is False
+        )
+        with pytest.raises(ConfigError, match="TXTFLOW_READ_ONLY"):
+            load_config(
+                {
+                    "TXTFLOW_BASE_URL": BASE_URL,
+                    "TXTFLOW_API_KEY": API_KEY,
+                    "TXTFLOW_READ_ONLY": "maybe",
+                }
+            )
 
     def test_empty_api_key_rejected(self) -> None:
         with pytest.raises(ConfigError):
@@ -95,9 +201,10 @@ class TestConfig:
         assert API_KEY not in str(config)
         assert "api_key=" not in repr(config)
 
-    def test_timeout_must_be_positive(self) -> None:
+    @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), float("-inf"), True])
+    def test_timeout_must_be_finite_and_positive(self, timeout: float) -> None:
         with pytest.raises(ConfigError):
-            TxtFlowConfig(base_url=BASE_URL, api_key=API_KEY, timeout_seconds=0)
+            TxtFlowConfig(base_url=BASE_URL, api_key=API_KEY, timeout_seconds=timeout)
 
 
 class TestPhoneNormalization:
@@ -111,6 +218,10 @@ class TestPhoneNormalization:
             ("  +44 20 7946 0958  ", "+442079460958"),
             ("1234567", "1234567"),
             ("123456789012345", "123456789012345"),
+            ("Call +1 (555) 010-0001 now", "+15550100001"),
+            ("++15550100001", "15550100001"),
+            ("+1+555+010+0001", "15550100001"),
+            ("001+1 555 010 0001", "00115550100001"),
         ],
     )
     def test_normalizes_like_api_without_guessing_country_code(
@@ -154,6 +265,42 @@ class TestBodyValidation:
     def test_non_string_body_rejected(self) -> None:
         with pytest.raises(ValidationError):
             validate_body(None)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "Hello [name]",
+            "Hello {name}",
+            "Hello {{name}}",
+            "[ order.id ]",
+            "{ customer_name }",
+            "{{ user.name }}",
+            "Code [code] ready",
+        ],
+    )
+    def test_template_placeholders_rejected_without_echoing_body(self, body: str) -> None:
+        with pytest.raises(ValidationError) as excinfo:
+            validate_body(body)
+        message = str(excinfo.value)
+        assert "exact preview is impossible" in message
+        assert "placeholders" in message
+        assert "Code" not in message
+        assert "Hello" not in message
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "Hello {name",
+            "Hello name}",
+            "Use [brackets sparingly",
+            "Plain text without placeholders.",
+            'JSON example {"a": 1} stays literal',
+            "Range [1, 2] stays literal",
+            "Arithmetic {a + b} stays literal",
+        ],
+    )
+    def test_plain_matched_brace_text_without_template_pattern_allowed(self, body: str) -> None:
+        assert validate_body(body) == body
 
 
 class TestIdempotencyKeyValidation:
@@ -292,6 +439,24 @@ class TestSendRequestAndTimings:
     def test_invalid_seconds_rejected(self, value: object) -> None:
         with pytest.raises(ValidationError):
             validate_positive_seconds(value, name="timeout")  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("value", [5, 120, 300])
+    def test_wait_timeout_bounds_accepted(self, value: float) -> None:
+        assert validate_wait_timeout(value) == float(value)
+
+    @pytest.mark.parametrize("value", [4.9, 0, -1, 300.1, float("nan"), float("inf")])
+    def test_wait_timeout_out_of_bounds_rejected(self, value: float) -> None:
+        with pytest.raises(ValidationError):
+            validate_wait_timeout(value)
+
+    @pytest.mark.parametrize("value", [2, 5, 300])
+    def test_wait_interval_bounds_accepted(self, value: float) -> None:
+        assert validate_wait_interval(value) == float(value)
+
+    @pytest.mark.parametrize("value", [1.9, 0.5, 0, -1, 300.1, float("nan"), float("inf")])
+    def test_wait_interval_out_of_bounds_rejected(self, value: float) -> None:
+        with pytest.raises(ValidationError):
+            validate_wait_interval(value)
 
     def test_build_send_request_error_does_not_echo_body(self) -> None:
         secret_body = "Your OTP is 493827"

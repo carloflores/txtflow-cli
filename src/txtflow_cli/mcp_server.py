@@ -11,32 +11,52 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 from . import __version__
 from .client import TxtFlowClient, doctor_from_env
 from .config import load_config
-from .errors import TxtFlowError, ValidationError
+from .errors import TxtFlowError
 from .validation import (
+    DEFAULT_WAIT_INTERVAL_SECONDS,
+    DEFAULT_WAIT_TIMEOUT_SECONDS,
     build_send_request,
     validate_message_id,
-    validate_positive_seconds,
+    validate_wait_interval,
+    validate_wait_timeout,
 )
-
-MIN_WAIT_TIMEOUT_SECONDS = 5.0
-MAX_WAIT_TIMEOUT_SECONDS = 300.0
-MIN_WAIT_INTERVAL_SECONDS = 0.5
-MAX_WAIT_INTERVAL_SECONDS = 300.0
 
 mcp = MCPServer(
     name="txtflow",
     version=__version__,
     instructions=(
         "TxtFlow sends real SMS through the user's paired Android phone. Use only for single "
-        "sends after explicit owner approval of the exact recipient and exact body, and for "
-        "read-only status checks. Preview first. Never bulk, schedule, or resend automatically. "
-        "Status 'sent' is not delivered. Never reveal the API key."
+        "sends after explicit per-call owner approval of the exact previewed recipient, body, "
+        "idempotency key, device and metadata, and for read-only status checks. Preview first "
+        "and re-preview if anything changes. Never bulk, schedule, or resend automatically. "
+        "Check the operator's STOP/opt-out suppression list and the recipient's local quiet "
+        "hours outside TxtFlow first; v1 cannot receive replies or enforce consent/quiet hours. "
+        "Status 'sent' is not delivered. Never reveal the API key. Tool annotations are hints "
+        "only; the host/agent must enforce the approval rule. TXTFLOW_READ_ONLY=1 disables sends."
     ),
 )
+
+
+def _annotations(
+    title: str,
+    *,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool = True,
+    open_world: bool = True,
+) -> ToolAnnotations:
+    return ToolAnnotations(
+        title=title,
+        readOnlyHint=read_only,
+        destructiveHint=destructive,
+        idempotentHint=idempotent,
+        openWorldHint=open_world,
+    )
 
 
 def _build_client() -> TxtFlowClient:
@@ -47,33 +67,23 @@ def _doctor_report() -> dict[str, Any]:
     return doctor_from_env()
 
 
-def _wait_timeout(value: float) -> float:
-    timeout = validate_positive_seconds(value, name="timeout_seconds")
-    if not (MIN_WAIT_TIMEOUT_SECONDS <= timeout <= MAX_WAIT_TIMEOUT_SECONDS):
-        raise ValidationError(
-            f"timeout_seconds must be between {MIN_WAIT_TIMEOUT_SECONDS:g} and "
-            f"{MAX_WAIT_TIMEOUT_SECONDS:g}."
-        )
-    return timeout
-
-
-def _wait_interval(value: float) -> float:
-    interval = validate_positive_seconds(value, name="interval_seconds")
-    if not (MIN_WAIT_INTERVAL_SECONDS <= interval <= MAX_WAIT_INTERVAL_SECONDS):
-        raise ValidationError(
-            f"interval_seconds must be between {MIN_WAIT_INTERVAL_SECONDS:g} and "
-            f"{MAX_WAIT_INTERVAL_SECONDS:g}."
-        )
-    return interval
-
-
 @mcp.tool(
     name="txtflow_doctor",
+    title="TxtFlow Doctor",
+    annotations=_annotations(
+        "TxtFlow Doctor",
+        read_only=True,
+        destructive=False,
+        open_world=True,
+    ),
     description=(
-        "Check TxtFlow configuration, public /api/health connectivity, and API key acceptance "
-        "using a read-only GET of a zero UUID message (HTTP 404 means the key is accepted). "
-        "Sends no SMS. Returns structured config, health and auth checks and never returns the "
-        "API key."
+        "Check TxtFlow configuration, public /api/health connectivity, and API key read access "
+        "using a read-only GET of a zero-UUID message. Only HTTP 404 with a valid TxtFlow "
+        "error envelope (error.code 'not_found' and a string message) is accepted for the auth "
+        "probe; HTTP 200 and unparsed 404s fail. Sends no SMS. Verifies read access only: it "
+        "does not test messages:write, so a read-only key can pass doctor and still fail send "
+        "with HTTP 403. Returns structured config, health and auth checks and never returns the "
+        "API key. Read-only tools are not blocked by TXTFLOW_READ_ONLY."
     ),
 )
 def txtflow_doctor() -> dict[str, Any]:
@@ -85,10 +95,21 @@ def txtflow_doctor() -> dict[str, Any]:
 
 @mcp.tool(
     name="txtflow_preview_message",
+    title="Preview TxtFlow Message",
+    annotations=_annotations(
+        "Preview TxtFlow Message",
+        read_only=True,
+        destructive=False,
+        open_world=False,
+    ),
     description=(
-        "Validate and preview ONE SMS recipient, body, character count, idempotency key, "
+        "Validate and preview ONE SMS recipient, exact body, character count, idempotency key, "
         "device and metadata. Makes no network call: sends no SMS and reads no API key. "
-        "Use preview first before requesting approval or sending."
+        "Use preview first, then show the normalized recipient, exact body, key, device and "
+        "metadata to the approving owner and obtain explicit approval of those exact values "
+        "before calling txtflow_send_message. If anything changes, preview and re-approve. "
+        "Rejects server-side brace/bracket template placeholders. Output includes the body "
+        "for owner approval; treat it as sensitive and show it only to the approving owner."
     ),
 )
 def txtflow_preview_message(
@@ -113,13 +134,26 @@ def txtflow_preview_message(
 
 @mcp.tool(
     name="txtflow_send_message",
+    title="Send TxtFlow SMS",
+    annotations=_annotations(
+        "Send TxtFlow SMS",
+        read_only=False,
+        destructive=True,
+        idempotent=True,
+        open_world=True,
+    ),
     description=(
-        "Send ONE real SMS through the user's paired Android phone. Call only after explicit "
-        "owner approval of the exact recipient and exact body; otherwise use "
-        "txtflow_preview_message only. One recipient only: never bulk, scheduled, or automatic "
-        "resends. Use preview first. Reuse the same idempotency_key on retries. Status 'sent' "
-        "is not delivered (it only means handed to the phone radio); confirm with "
-        "txtflow_get_message or txtflow_wait_for_message. Returns message and replayed."
+        "Send ONE real SMS through the user's paired Android phone. Use preview first. Call "
+        "only after explicit per-call owner approval of the exact previewed recipient, exact "
+        "body, idempotency key, device and metadata; otherwise use txtflow_preview_message "
+        "only. The host/agent must obtain that approval: tool annotations are hints only and "
+        "this server cannot prove approval happened. One recipient only: never bulk, "
+        "scheduled, or automatic resends. Reuse the exact same idempotency_key and payload on "
+        "retries; a replay that does not match the request is rejected. Status 'sent' is not "
+        "delivered (it only means handed to the phone radio); confirm with "
+        "txtflow_get_message or txtflow_wait_for_message. Blocked when TXTFLOW_READ_ONLY is "
+        "truthy. Returns replayed, idempotencyKey and a minimal message status without body, "
+        "metadata, phone number or device fields."
     ),
 )
 def txtflow_send_message(
@@ -151,16 +185,24 @@ def txtflow_send_message(
             )
     except TxtFlowError as exc:
         raise ToolError(str(exc)) from exc
-    return result.to_dict()
+    return result.to_status_dict()
 
 
 @mcp.tool(
     name="txtflow_get_message",
+    title="Get TxtFlow Message Status",
+    annotations=_annotations(
+        "Get TxtFlow Message Status",
+        read_only=True,
+        destructive=False,
+        open_world=True,
+    ),
     description=(
         "Read the current status of ONE TxtFlow message by UUID. Read-only: sends no SMS. "
         "Status values are queued, fetched, sent, delivered and failed. Status 'sent' is not "
         "delivered; only 'delivered' confirms carrier delivery. For failed messages inspect "
-        "failureCode and errorMessage. Returns the message and timedOut=false."
+        "failureCode and errorMessage. Returns timedOut=false and a minimal status message "
+        "without body, metadata, phone number or device fields."
     ),
 )
 def txtflow_get_message(message_id: str) -> dict[str, Any]:
@@ -170,28 +212,37 @@ def txtflow_get_message(message_id: str) -> dict[str, Any]:
             message = client.get_message(canonical_id)
     except TxtFlowError as exc:
         raise ToolError(str(exc)) from exc
-    return {"message": message.to_dict(), "timedOut": False}
+    return {"message": message.to_status_dict(), "timedOut": False}
 
 
 @mcp.tool(
     name="txtflow_wait_for_message",
+    title="Wait for TxtFlow Message",
+    annotations=_annotations(
+        "Wait for TxtFlow Message",
+        read_only=True,
+        destructive=False,
+        open_world=True,
+    ),
     description=(
         "Poll ONE TxtFlow message (read-only, sends no SMS) until status is delivered or "
-        "failed, or until timeout_seconds expires. timeout_seconds must be between 5 and 300 "
-        "(default 120); interval_seconds between 0.5 and 300 (default 5). Status 'sent' is "
-        "not delivered, so waiting continues through 'sent'. Returns the last message and "
-        "timedOut. Never sends or retries an SMS; do not resend automatically after a timeout."
+        "failed, or until the wait budget timeout_seconds runs out. timeout_seconds must be "
+        "between 5 and 300 (default 120); interval_seconds between 2 and 300 (default 5). "
+        "Minor transport overhead may add a little time. Status 'sent' is not delivered, so "
+        "waiting continues through 'sent'. Returns timedOut and the last known message as a "
+        "minimal status without body, metadata, phone number or device fields. Never sends or "
+        "retries an SMS; do not resend automatically after a timeout."
     ),
 )
 def txtflow_wait_for_message(
     message_id: str,
-    timeout_seconds: float = 120.0,
-    interval_seconds: float = 5.0,
+    timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
+    interval_seconds: float = DEFAULT_WAIT_INTERVAL_SECONDS,
 ) -> dict[str, Any]:
     try:
         canonical_id = validate_message_id(message_id)
-        timeout = _wait_timeout(timeout_seconds)
-        interval = _wait_interval(interval_seconds)
+        timeout = validate_wait_timeout(timeout_seconds)
+        interval = validate_wait_interval(interval_seconds)
         with _build_client() as client:
             result = client.wait_for_message(
                 canonical_id,
@@ -200,7 +251,7 @@ def txtflow_wait_for_message(
             )
     except TxtFlowError as exc:
         raise ToolError(str(exc)) from exc
-    return result.to_dict()
+    return result.to_status_dict()
 
 
 def main() -> None:

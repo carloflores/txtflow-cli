@@ -9,3 +9,5 @@ def _clean_txtflow_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.delenv("TXTFLOW_BASE_URL", raising=False)
     monkeypatch.delenv("TXTFLOW_API_KEY", raising=False)
+    monkeypatch.delenv("TXTFLOW_READ_ONLY", raising=False)
+    monkeypatch.delenv("TXTFLOW_ALLOW_INSECURE_HTTP", raising=False)

@@ -13,10 +13,13 @@ from .config import load_config
 from .errors import TxtFlowError, ValidationError
 from .models import SendResult, WaitResult
 from .validation import (
+    DEFAULT_WAIT_INTERVAL_SECONDS,
+    DEFAULT_WAIT_TIMEOUT_SECONDS,
     build_send_request,
     parse_metadata_options,
     validate_message_id,
-    validate_positive_seconds,
+    validate_wait_interval,
+    validate_wait_timeout,
 )
 
 app = typer.Typer(
@@ -96,6 +99,8 @@ def _print_send_human(result: SendResult) -> None:
     typer.echo(f"  To: {message.phone_number}")
     typer.echo(f"  Status: {message.status}")
     typer.echo(f"  Replayed: {'yes' if result.replayed else 'no'}")
+    if result.idempotency_key is not None:
+        typer.echo(f"  Idempotency-Key: {result.idempotency_key}")
     typer.echo(f"  Check status: txtflow status {message.id}")
 
 
@@ -153,7 +158,10 @@ def doctor(
     ctx: typer.Context,
     json_output: JsonOption = False,
 ) -> None:
-    """Check config, TxtFlow health, and API key acceptance without sending an SMS."""
+    """Check config, TxtFlow health, and read-only API key acceptance without sending an SMS.
+
+    Doctor does not test messages:write; report failures go to stdout and exit 1.
+    """
 
     as_json = _use_json(ctx, json_output)
     report = doctor_from_env()
@@ -321,16 +329,28 @@ def status(
     message_id: Annotated[str, typer.Argument(help="Message UUID returned by send.")],
     wait: Annotated[
         bool,
-        typer.Option("--wait", help="Poll until delivered or failed, or until --timeout."),
+        typer.Option(
+            "--wait",
+            help="Poll until delivered or failed, or until the wait budget (--timeout) runs out.",
+        ),
     ] = False,
     timeout: Annotated[
         float,
-        typer.Option("--timeout", help="Maximum seconds to wait with --wait (default 120)."),
-    ] = 120.0,
+        typer.Option(
+            "--timeout",
+            help=(
+                "Wait budget in seconds with --wait (5 to 300, default 120). "
+                "Ignored without --wait."
+            ),
+        ),
+    ] = DEFAULT_WAIT_TIMEOUT_SECONDS,
     interval: Annotated[
         float,
-        typer.Option("--interval", help="Seconds between polls with --wait (default 5)."),
-    ] = 5.0,
+        typer.Option(
+            "--interval",
+            help="Seconds between polls with --wait (2 to 300, default 5). Ignored without --wait.",
+        ),
+    ] = DEFAULT_WAIT_INTERVAL_SECONDS,
     json_output: JsonOption = False,
 ) -> None:
     """Fetch one message's delivery status. Read-only; never sends an SMS."""
@@ -338,10 +358,10 @@ def status(
     as_json = _use_json(ctx, json_output)
     try:
         canonical_id = validate_message_id(message_id)
-        timeout_seconds = validate_positive_seconds(timeout, name="timeout")
-        interval_seconds = validate_positive_seconds(interval, name="interval")
         with _build_client() as client:
             if wait:
+                timeout_seconds = validate_wait_timeout(timeout, name="timeout")
+                interval_seconds = validate_wait_interval(interval, name="interval")
                 result = client.wait_for_message(
                     canonical_id,
                     timeout_seconds=timeout_seconds,

@@ -21,6 +21,7 @@ from tests.support import (
     error_response,
     json_response,
     make_client,
+    make_config,
     make_message,
 )
 from txtflow_cli import __version__
@@ -253,6 +254,18 @@ class TestPreview:
                 ],
                 "Duplicate metadata key",
             ),
+            (
+                ["--to", PHONE, "--body", "Hello [name] please", "--idempotency-key", "k1"],
+                "exact preview is impossible",
+            ),
+            (
+                ["--to", PHONE, "--body", "Hello {name} please", "--idempotency-key", "k1"],
+                "exact preview is impossible",
+            ),
+            (
+                ["--to", PHONE, "--body", "Hello {{name}} please", "--idempotency-key", "k1"],
+                "exact preview is impossible",
+            ),
         ],
     )
     def test_preview_invalid_input_exits_nonzero(
@@ -271,6 +284,18 @@ class TestPreview:
         )
         assert result.exit_code == 1
         assert secret_body not in result.output
+
+    def test_preview_template_placeholder_error_never_echoes_secret_body(self) -> None:
+        secret_body = "Your OTP [code] is 998877"
+        result = runner.invoke(
+            app,
+            ["preview", "--to", PHONE, "--body", secret_body, "--idempotency-key", "k1"],
+            env={},
+        )
+        assert result.exit_code == 1
+        assert "exact preview is impossible" in result.stderr
+        assert "Your OTP" not in result.output
+        assert "998877" not in result.output
 
 
 class TestSend:
@@ -303,6 +328,7 @@ class TestSend:
         assert f"To: {PHONE}" in result.stdout
         assert "Status: queued" in result.stdout
         assert "Replayed: no" in result.stdout
+        assert "Idempotency-Key: order-1042" in result.stdout
         assert f"Check status: txtflow status {MESSAGE_ID}" in result.stdout
         assert BODY not in result.stdout
         assert API_KEY not in result.output
@@ -355,6 +381,7 @@ class TestSend:
         assert json.loads(result.stdout) == {
             "message": make_message(),
             "replayed": False,
+            "idempotencyKey": "order-1042",
         }
 
     def test_send_missing_env_is_clear_and_safe(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -443,6 +470,142 @@ class TestSend:
     def test_send_missing_required_option_is_usage_error(self) -> None:
         result = runner.invoke(app, ["send", "--to", PHONE], env=VALID_ENV)
         assert result.exit_code == 2
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"phoneNumber": "+15550100099"},
+            {"body": "Different body text"},
+            {"deviceId": "11111111-2222-4333-8444-555555555555"},
+            {"metadata": {"source": "api", "orderId": "9999"}},
+            {"direction": "inbound"},
+            {"status": "unknown"},
+        ],
+    )
+    def test_send_replay_mismatch_exits_1_without_leaking_request_data(
+        self, monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any]
+    ) -> None:
+        other_phone = "+15550100099"
+        other_device = "11111111-2222-4333-8444-555555555555"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            payload = make_message(
+                deviceId=DEVICE_ID,
+                metadata={"source": "api", "orderId": "1042"},
+            )
+            payload.update(overrides)
+            return json_response(200, payload)
+
+        install_transport(monkeypatch, handler)
+        result = runner.invoke(
+            app,
+            [
+                "send",
+                "--to",
+                "+1 (555) 010-0001",
+                "--body",
+                BODY,
+                "--idempotency-key",
+                "order-1042",
+                "--device-id",
+                DEVICE_ID,
+                "--metadata",
+                "orderId=1042",
+            ],
+            env=VALID_ENV,
+        )
+        assert result.exit_code == 1
+        assert "already used for a different message" in result.stderr
+        assert "No new SMS was sent" in result.stderr
+        assert "do not reuse this key" in result.stderr
+        for secret in (
+            API_KEY,
+            BODY,
+            PHONE,
+            other_phone,
+            DEVICE_ID,
+            other_device,
+            "Different body text",
+            "9999",
+            "1042",
+        ):
+            assert secret not in result.output
+
+    def test_send_201_mismatch_exits_1_safely(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return json_response(201, make_message(body="Different body text"))
+
+        install_transport(monkeypatch, handler)
+        result = runner.invoke(app, valid_send_args(), env=VALID_ENV)
+        assert result.exit_code == 1
+        assert "does not match the request" in result.stderr
+        assert "Check TxtFlow before retrying with the same idempotency key" in result.stderr
+        for secret in (API_KEY, BODY, PHONE, "Different body text"):
+            assert secret not in result.output
+
+    def test_send_template_placeholder_exits_1_without_http_or_body_echo(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("HTTP should not be called")
+
+        install_transport(monkeypatch, handler)
+        result = runner.invoke(
+            app,
+            [
+                "send",
+                "--to",
+                PHONE,
+                "--body",
+                "Your OTP [code] is 998877",
+                "--idempotency-key",
+                "order-1042",
+            ],
+            env=VALID_ENV,
+        )
+        assert result.exit_code == 1
+        assert "exact preview is impossible" in result.stderr
+        assert "Your OTP" not in result.output
+        assert "998877" not in result.output
+
+    def test_send_blocked_when_read_only_env_enabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def forbid_send(*args: Any, **kwargs: Any) -> None:
+            raise AssertionError("no HTTP call should happen in read-only mode")
+
+        monkeypatch.setattr(httpx.Client, "send", forbid_send)
+        result = runner.invoke(
+            app,
+            valid_send_args(),
+            env={**VALID_ENV, "TXTFLOW_READ_ONLY": "1"},
+        )
+        assert result.exit_code == 1
+        assert "TXTFLOW_READ_ONLY" in result.stderr
+        assert "real SMS sends are disabled" in result.stderr
+        assert API_KEY not in result.output
+        assert BODY not in result.output
+
+    @pytest.mark.parametrize(
+        "base_url", ["http://[::1", "https://127.0.0.1:bad", "https://example.com:abc"]
+    )
+    def test_send_invalid_base_url_is_safe_config_error_no_traceback(
+        self, monkeypatch: pytest.MonkeyPatch, base_url: str
+    ) -> None:
+        def forbid_send(*args: Any, **kwargs: Any) -> None:
+            raise AssertionError("no HTTP call should happen with invalid URL")
+
+        monkeypatch.setattr(httpx.Client, "send", forbid_send)
+        result = runner.invoke(
+            app,
+            valid_send_args(),
+            env={"TXTFLOW_BASE_URL": base_url, "TXTFLOW_API_KEY": API_KEY},
+        )
+        assert result.exit_code == 1
+        assert result.stderr.startswith("Error: ")
+        assert "TXTFLOW_BASE_URL" in result.stderr
+        assert "Traceback" not in result.output
+        assert "Unexpected" not in result.output
+        assert API_KEY not in result.output
+        assert BODY not in result.output
 
 
 class TestStatus:
@@ -570,7 +733,7 @@ class TestStatus:
         payload = json.loads(result.stdout)
         assert payload["timedOut"] is True
         assert payload["message"]["status"] == "sent"
-        assert len(calls) == 4
+        assert len(calls) == 3
         assert sleeps == [5.0, 5.0, 2.0]
 
     def test_status_wait_stops_on_delivered(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -626,11 +789,24 @@ class TestStatus:
         assert sleeps == [5.0, 1.0]
 
     @pytest.mark.parametrize(
-        ("option", "value"),
-        [("--timeout", "0"), ("--timeout", "-1"), ("--interval", "0"), ("--interval", "-2")],
+        ("option", "value", "expected"),
+        [
+            ("--timeout", "0", "greater than 0"),
+            ("--timeout", "-1", "greater than 0"),
+            ("--interval", "0", "greater than 0"),
+            ("--interval", "-2", "greater than 0"),
+            ("--timeout", "4.9", "between 5 and 300"),
+            ("--timeout", "300.1", "between 5 and 300"),
+            ("--interval", "1.9", "between 2 and 300"),
+            ("--interval", "300.1", "between 2 and 300"),
+        ],
     )
     def test_status_wait_invalid_timing_exits_1_without_http(
-        self, monkeypatch: pytest.MonkeyPatch, option: str, value: str
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        option: str,
+        value: str,
+        expected: str,
     ) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             raise AssertionError("HTTP should not be called")
@@ -642,7 +818,94 @@ class TestStatus:
             env=VALID_ENV,
         )
         assert result.exit_code == 1
-        assert "greater than 0" in result.stderr
+        assert expected in result.stderr
+
+    @pytest.mark.parametrize(
+        ("option", "value"),
+        [("--timeout", "0"), ("--timeout", "-5"), ("--timeout", "1000"), ("--timeout", "nan")],
+    )
+    def test_status_without_wait_does_not_validate_timeout(
+        self, monkeypatch: pytest.MonkeyPatch, option: str, value: str
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return json_response(200, make_message(status="delivered"))
+
+        install_transport(monkeypatch, handler)
+        result = runner.invoke(
+            app,
+            ["status", MESSAGE_ID, option, value, "--json"],
+            env=VALID_ENV,
+        )
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["timedOut"] is False
+
+    @pytest.mark.parametrize(
+        ("option", "value"),
+        [("--interval", "0"), ("--interval", "-1"), ("--interval", "0.5"), ("--interval", "1000")],
+    )
+    def test_status_without_wait_does_not_validate_interval(
+        self, monkeypatch: pytest.MonkeyPatch, option: str, value: str
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return json_response(200, make_message(status="delivered"))
+
+        install_transport(monkeypatch, handler)
+        result = runner.invoke(
+            app,
+            ["status", MESSAGE_ID, option, value, "--json"],
+            env=VALID_ENV,
+        )
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["timedOut"] is False
+
+    @pytest.mark.parametrize("timeout", ["5", "300"])
+    def test_status_wait_accepts_timeout_boundaries(
+        self, monkeypatch: pytest.MonkeyPatch, timeout: str
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return json_response(200, make_message(status="delivered"))
+
+        install_transport(monkeypatch, handler)
+        result = runner.invoke(
+            app,
+            ["status", MESSAGE_ID, "--wait", "--timeout", timeout, "--interval", "2"],
+            env=VALID_ENV,
+        )
+        assert result.exit_code == 0, result.output
+
+    def test_status_wait_initial_timeout_exits_1_safe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        install_transport(monkeypatch, handler)
+        result = runner.invoke(
+            app,
+            ["status", MESSAGE_ID, "--wait", "--timeout", "5", "--interval", "2"],
+            env=VALID_ENV,
+        )
+        assert result.exit_code == 1
+        assert "before any status was known" in result.stderr
+        assert API_KEY not in result.output
+        assert BODY not in result.output
+
+    def test_status_works_in_read_only_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return json_response(200, make_message(status="delivered"))
+
+        monkeypatch.setattr(
+            cli_module,
+            "_build_client",
+            lambda: make_client(handler, config=make_config(read_only=True)),
+        )
+        result = runner.invoke(
+            app,
+            ["status", MESSAGE_ID, "--json"],
+            env={**VALID_ENV, "TXTFLOW_READ_ONLY": "1"},
+        )
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["message"]["status"] == "delivered"
 
     def test_status_http_error_exits_1_safely(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -674,7 +937,10 @@ class TestDoctorCommand:
         assert result.exit_code == 0, result.output
         assert "Config: OK" in result.stdout
         assert "Health: OK" in result.stdout
-        assert "Auth: OK - API key accepted (probe message not found)." in result.stdout
+        assert (
+            "Auth: OK - API key accepted for read access (probe message not found). "
+            "Doctor does not test messages:write."
+        ) in result.stdout
         assert "Result: OK" in result.stdout
         assert API_KEY not in result.output
 
@@ -758,3 +1024,43 @@ class TestDoctorCommand:
         assert "Health: SKIPPED" in result.stdout
         assert "Auth: SKIPPED" in result.stdout
         assert "Result: FAILED" in result.stdout
+
+    def test_doctor_failure_report_goes_to_stdout_not_stderr(self) -> None:
+        result = runner.invoke(app, ["doctor", "--json"], env={})
+        assert result.exit_code == 1
+        payload = json.loads(result.stdout)
+        assert payload["ok"] is False
+        assert result.stderr == ""
+
+    @pytest.mark.parametrize(
+        "base_url",
+        ["http://[::1", "https://127.0.0.1:bad", "https://example.com:abc"],
+    )
+    def test_doctor_invalid_base_url_returns_safe_json_report_no_traceback(
+        self, base_url: str
+    ) -> None:
+        result = runner.invoke(
+            app,
+            ["doctor", "--json"],
+            env={"TXTFLOW_BASE_URL": base_url, "TXTFLOW_API_KEY": API_KEY},
+        )
+        assert result.exit_code == 1
+        assert result.stderr == ""
+        payload = json.loads(result.stdout)
+        assert payload["ok"] is False
+        assert payload["config"]["ok"] is False
+        assert payload["health"]["skipped"] is True
+        assert payload["auth"]["skipped"] is True
+        assert "Traceback" not in result.output
+        assert API_KEY not in result.output
+
+    def test_doctor_rejects_remote_plain_http_with_safe_report(self) -> None:
+        result = runner.invoke(
+            app,
+            ["doctor", "--json"],
+            env={"TXTFLOW_BASE_URL": "http://txtflow.test", "TXTFLOW_API_KEY": API_KEY},
+        )
+        assert result.exit_code == 1
+        payload = json.loads(result.stdout)
+        assert payload["config"]["ok"] is False
+        assert "TXTFLOW_ALLOW_INSECURE_HTTP" in payload["config"]["message"]

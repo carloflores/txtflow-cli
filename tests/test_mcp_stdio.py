@@ -26,7 +26,12 @@ async def _handshake_scenario() -> None:
     params = StdioServerParameters(
         command=command,
         args=args,
-        env={"TXTFLOW_BASE_URL": "", "TXTFLOW_API_KEY": ""},
+        env={
+            "TXTFLOW_BASE_URL": "",
+            "TXTFLOW_API_KEY": "",
+            "TXTFLOW_READ_ONLY": "",
+            "TXTFLOW_ALLOW_INSECURE_HTTP": "",
+        },
     )
     async with stdio_client(params) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
@@ -35,7 +40,23 @@ async def _handshake_scenario() -> None:
             assert init.server_info.version == "0.1.0"
 
             tools = await session.list_tools()
-            assert {tool.name for tool in tools.tools} == EXPECTED_TOOLS
+            by_name = {tool.name: tool for tool in tools.tools}
+            assert set(by_name) == EXPECTED_TOOLS
+            assert by_name["txtflow_send_message"].annotations.read_only_hint is False
+            assert by_name["txtflow_send_message"].annotations.destructive_hint is True
+            assert by_name["txtflow_send_message"].annotations.idempotent_hint is True
+            assert by_name["txtflow_send_message"].annotations.open_world_hint is True
+            assert by_name["txtflow_send_message"].annotations.title == "Send TxtFlow SMS"
+            for name in (
+                "txtflow_doctor",
+                "txtflow_preview_message",
+                "txtflow_get_message",
+                "txtflow_wait_for_message",
+            ):
+                annotations = by_name[name].annotations
+                assert annotations.read_only_hint is True
+                assert annotations.destructive_hint is False
+                assert annotations.title
 
             preview = await session.call_tool(
                 "txtflow_preview_message",
@@ -61,6 +82,14 @@ async def _handshake_scenario() -> None:
             )
             assert bad_preview.is_error is True
             assert "7 to 15 digits" in bad_preview.content[0].text
+
+            template_preview = await session.call_tool(
+                "txtflow_preview_message",
+                {"to": "+15550100001", "body": "Hi [name] secret 998877", "idempotency_key": "k1"},
+            )
+            assert template_preview.is_error is True
+            assert "exact preview is impossible" in template_preview.content[0].text
+            assert "998877" not in template_preview.content[0].text
 
             missing_env_send = await session.call_tool(
                 "txtflow_send_message",

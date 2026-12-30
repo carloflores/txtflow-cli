@@ -5,6 +5,7 @@ from .config import TxtFlowConfig, load_config
 from .errors import (
     ApiError,
     ConfigError,
+    IdempotencyConflictError,
     NetworkError,
     RequestTimeoutError,
     ResponseError,
@@ -19,6 +20,7 @@ __version__ = "0.1.0"
 __all__ = [
     "ApiError",
     "ConfigError",
+    "IdempotencyConflictError",
     "Message",
     "NetworkError",
     "RequestTimeoutError",

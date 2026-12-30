@@ -23,13 +23,27 @@ MAX_BODY_CHARS = 4096
 MAX_IDEMPOTENCY_KEY_CHARS = 64
 MAX_METADATA_KEYS = 50
 MAX_METADATA_BYTES = 4096
+MIN_WAIT_TIMEOUT_SECONDS = 5.0
+MAX_WAIT_TIMEOUT_SECONDS = 300.0
+DEFAULT_WAIT_TIMEOUT_SECONDS = 120.0
+MIN_WAIT_INTERVAL_SECONDS = 2.0
+MAX_WAIT_INTERVAL_SECONDS = 300.0
+DEFAULT_WAIT_INTERVAL_SECONDS = 5.0
+
+# Same pattern as TxtFlow's apps/api/app/modules/messages/templates.py. The
+# public send endpoint substitutes any matching placeholder on the server, so
+# an exact client-side preview is impossible for bodies containing one.
+TEMPLATE_PATTERN = re.compile(
+    r"\{\{\s*[A-Za-z0-9_.]+\s*\}\}|\{\s*[A-Za-z0-9_.]+\s*\}|\[\s*[A-Za-z0-9_.]+\s*\]"
+)
 
 
 def normalize_phone_number(value: str) -> str:
     """Normalize a phone number the same way the TxtFlow API does.
 
-    Spaces and punctuation are removed, an optional leading ``+`` is kept, and
-    7 to 15 digits are required. A country code is never guessed or added.
+    All non-digit characters, including letters and extra ``+`` signs, are
+    discarded; only a single leading ``+`` is preserved. 7 to 15 digits are
+    required. A country code is never guessed or added.
     """
 
     if not isinstance(value, str):
@@ -56,6 +70,12 @@ def validate_body(body: str) -> str:
         raise ValidationError("Message body is required.")
     if len(cleaned) > MAX_BODY_CHARS:
         raise ValidationError(f"Message body must be {MAX_BODY_CHARS} characters or fewer.")
+    if TEMPLATE_PATTERN.search(cleaned):
+        raise ValidationError(
+            "Message body contains a brace or bracket placeholder that TxtFlow would "
+            "substitute on the server, so an exact preview is impossible. Rewrite the "
+            "message without placeholders such as {name}, {{name}}, or [name]."
+        )
     return cleaned
 
 
@@ -154,9 +174,34 @@ def validate_positive_seconds(value: float, *, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValidationError(f"{name} must be a number.")
     seconds = float(value)
-    if not math.isfinite(seconds) or seconds <= 0:
+    if not math.isfinite(seconds):
+        raise ValidationError(f"{name} must be a finite number greater than 0.")
+    if seconds <= 0:
         raise ValidationError(f"{name} must be greater than 0.")
     return seconds
+
+
+def validate_wait_timeout(value: float, *, name: str = "timeout_seconds") -> float:
+    """Validate a wait budget shared by the CLI and MCP tools (5 to 300 seconds)."""
+
+    timeout = validate_positive_seconds(value, name=name)
+    if not (MIN_WAIT_TIMEOUT_SECONDS <= timeout <= MAX_WAIT_TIMEOUT_SECONDS):
+        raise ValidationError(
+            f"{name} must be between {MIN_WAIT_TIMEOUT_SECONDS:g} and {MAX_WAIT_TIMEOUT_SECONDS:g}."
+        )
+    return timeout
+
+
+def validate_wait_interval(value: float, *, name: str = "interval_seconds") -> float:
+    """Validate a poll interval shared by the CLI and MCP tools (2 to 300 seconds)."""
+
+    interval = validate_positive_seconds(value, name=name)
+    if not (MIN_WAIT_INTERVAL_SECONDS <= interval <= MAX_WAIT_INTERVAL_SECONDS):
+        raise ValidationError(
+            f"{name} must be between {MIN_WAIT_INTERVAL_SECONDS:g} and "
+            f"{MAX_WAIT_INTERVAL_SECONDS:g}."
+        )
+    return interval
 
 
 @dataclass(frozen=True)

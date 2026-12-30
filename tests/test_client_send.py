@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from email.utils import format_datetime
 from typing import Any
 
 import httpx
 import pytest
 
+import txtflow_cli.client as client_module
 from tests.support import (
     API_KEY,
     BASE_URL,
@@ -15,14 +16,18 @@ from tests.support import (
     DEVICE_ID,
     MESSAGE_ID,
     PHONE,
+    bad_gzip_response,
     error_response,
     json_response,
     make_client,
+    make_config,
     make_message,
     request_json,
 )
 from txtflow_cli.errors import (
     ApiError,
+    ConfigError,
+    IdempotencyConflictError,
     NetworkError,
     RequestTimeoutError,
     ResponseError,
@@ -30,13 +35,16 @@ from txtflow_cli.errors import (
     ValidationError,
 )
 
+OTHER_PHONE = "+15550100099"
+OTHER_DEVICE_ID = "11111111-2222-4333-8444-555555555555"
+
 
 def test_send_success_201_request_shape_and_result() -> None:
     captured: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured.append(request)
-        return json_response(201, make_message())
+        return json_response(201, make_message(deviceId=DEVICE_ID, deviceName="Studio phone"))
 
     client = make_client(handler)
     result = client.send_message(
@@ -69,8 +77,14 @@ def test_send_success_201_request_shape_and_result() -> None:
     assert result.message.phone_number == PHONE
     assert result.message.body == BODY
     assert result.message.failure_code is None
-    assert result.message.to_dict() == make_message()
-    assert result.to_dict() == {"message": make_message(), "replayed": False}
+    assert result.message.device_id == DEVICE_ID
+    assert result.message.to_dict() == make_message(deviceId=DEVICE_ID, deviceName="Studio phone")
+    assert result.idempotency_key == "order-1042"
+    assert result.to_dict() == {
+        "message": make_message(deviceId=DEVICE_ID, deviceName="Studio phone"),
+        "replayed": False,
+        "idempotencyKey": "order-1042",
+    }
 
 
 def test_send_omits_optional_fields_when_unset() -> None:
@@ -105,7 +119,11 @@ def test_send_replay_200_sets_replayed_true() -> None:
     assert captured[0].headers["Idempotency-Key"] == "order-1042"
     assert result.replayed is True
     assert result.message.status == "delivered"
-    assert result.to_dict() == {"message": replayed_message, "replayed": True}
+    assert result.to_dict() == {
+        "message": replayed_message,
+        "replayed": True,
+        "idempotencyKey": "order-1042",
+    }
 
 
 @pytest.mark.parametrize(
@@ -362,7 +380,8 @@ def test_send_timeout_exhausted_bounded_same_key_and_safe_message() -> None:
     error = excinfo.value
     assert error.attempts == 3
     assert "timed out after 3 attempt(s)" in str(error)
-    assert "same idempotency key" in str(error)
+    assert "outcome is unknown" in str(error)
+    assert "exact same recipient, body, and idempotency key" in str(error)
     assert len(captured) == 3
     assert sleeps == [1.0, 2.0]
     assert {request.headers["Idempotency-Key"] for request in captured} == {"order-1042"}
@@ -407,24 +426,55 @@ def test_send_error_envelope_redacts_key_and_body_if_server_echoes_them() -> Non
     assert "[redacted]" in text
 
 
-def test_send_invalid_response_json_raises_safe_response_error() -> None:
+@pytest.mark.parametrize("status_code", [200, 201])
+def test_send_invalid_response_json_raises_safe_response_error(status_code: int) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(201, text=f"<html>{API_KEY} {BODY}</html>")
+        return httpx.Response(status_code, text=f"<html>{API_KEY} {BODY}</html>")
 
     with make_client(handler) as client, pytest.raises(ResponseError) as excinfo:
         client.send_message(PHONE, BODY, "order-1042")
 
-    assert "not valid JSON" in str(excinfo.value)
-    assert API_KEY not in str(excinfo.value)
-    assert BODY not in str(excinfo.value)
+    text = str(excinfo.value)
+    assert "not valid JSON" in text
+    assert "outcome is unknown" in text
+    assert "exact same recipient, body, and idempotency key" in text
+    assert API_KEY not in text
+    assert BODY not in text
+    assert PHONE not in text
+
+
+def test_send_bad_gzip_response_raises_safe_outcome_unknown_response_error() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return bad_gzip_response(201)
+
+    with make_client(handler) as client, pytest.raises(ResponseError) as excinfo:
+        client.send_message(PHONE, BODY, "order-1042")
+
+    text = str(excinfo.value)
+    assert calls == 1
+    assert "outcome is unknown" in text
+    assert "exact same recipient, body, and idempotency key" in text
+    assert API_KEY not in text
+    assert BODY not in text
+    assert PHONE not in text
+    assert "not-a-gzip" not in text
 
 
 def test_send_response_missing_status_raises_response_error() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return json_response(201, {"id": MESSAGE_ID})
 
-    with make_client(handler) as client, pytest.raises(ResponseError, match="without a status"):
+    with (
+        make_client(handler) as client,
+        pytest.raises(ResponseError, match="without a status") as excinfo,
+    ):
         client.send_message(PHONE, BODY, "order-1042")
+    assert "outcome is unknown" in str(excinfo.value)
+    assert "exact same recipient, body, and idempotency key" in str(excinfo.value)
 
 
 def test_send_unexpected_2xx_not_retried() -> None:
@@ -471,3 +521,430 @@ def test_send_validation_failure_makes_no_request(kwargs: dict[str, Any]) -> Non
         client.send_message(**kwargs)
 
     assert calls == 0
+
+
+def test_send_replay_same_request_with_device_and_metadata_subset_succeeds() -> None:
+    returned = make_message(
+        deviceId=DEVICE_ID,
+        metadata={"orderId": "1042", "source": "api", "extra": "ok"},
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return json_response(200, returned)
+
+    with make_client(handler) as client:
+        result = client.send_message(
+            PHONE,
+            BODY,
+            "order-1042",
+            device_id=DEVICE_ID,
+            metadata={"orderId": "1042"},
+        )
+
+    assert result.replayed is True
+    assert result.message.id == MESSAGE_ID
+    assert result.idempotency_key == "order-1042"
+
+
+def test_send_without_device_or_metadata_accepts_any_returned_values() -> None:
+    returned = make_message(
+        deviceId=OTHER_DEVICE_ID,
+        metadata={"anything": "goes", "source": "api"},
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return json_response(200, returned)
+
+    with make_client(handler) as client:
+        result = client.send_message(PHONE, BODY, "order-1042")
+
+    assert result.replayed is True
+    assert result.message.device_id == OTHER_DEVICE_ID
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"phoneNumber": OTHER_PHONE},
+        {"body": "Different body text"},
+        {"deviceId": OTHER_DEVICE_ID},
+        {"deviceId": None},
+        {"metadata": {"orderId": "9999", "source": "api"}},
+        {"metadata": None},
+        {"direction": "inbound"},
+        {"status": "unknown"},
+    ],
+)
+def test_send_replay_mismatch_raises_safe_conflict(overrides: dict[str, Any]) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return json_response(200, make_message(**overrides))
+
+    with make_client(handler) as client, pytest.raises(IdempotencyConflictError) as excinfo:
+        client.send_message(
+            PHONE,
+            BODY,
+            "order-1042",
+            device_id=DEVICE_ID,
+            metadata={"orderId": "1042"},
+        )
+
+    error = excinfo.value
+    text = str(error)
+    assert calls == 1
+    assert isinstance(error, ApiError)
+    assert error.status_code == 409
+    assert error.code == "idempotency_key_mismatch"
+    assert error.retry_after is None
+    assert "already used for a different message" in text
+    assert "No new SMS was sent" in text
+    assert "do not reuse this key" in text
+    for secret in (
+        API_KEY,
+        BODY,
+        PHONE,
+        OTHER_PHONE,
+        DEVICE_ID,
+        OTHER_DEVICE_ID,
+        "Different body text",
+        "9999",
+        "1042",
+    ):
+        assert secret not in text
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"phoneNumber": OTHER_PHONE},
+        {"body": "Different body text"},
+        {"deviceId": OTHER_DEVICE_ID},
+        {"metadata": {"orderId": "9999", "source": "api"}},
+        {"direction": "inbound"},
+        {"status": "unknown"},
+    ],
+)
+def test_send_201_mismatch_raises_safe_response_error(overrides: dict[str, Any]) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        payload = make_message(
+            deviceId=DEVICE_ID,
+            metadata={"source": "api", "orderId": "1042"},
+        )
+        for key, value in overrides.items():
+            if key == "metadata":
+                payload["metadata"] = {"source": "api", **value}
+            else:
+                payload[key] = value
+        return json_response(201, payload)
+
+    with make_client(handler) as client, pytest.raises(ResponseError) as excinfo:
+        client.send_message(
+            PHONE,
+            BODY,
+            "order-1042",
+            device_id=DEVICE_ID,
+            metadata={"orderId": "1042"},
+        )
+
+    text = str(excinfo.value)
+    assert calls == 1
+    assert "does not match the request" in text
+    assert "Check TxtFlow before retrying with the same idempotency key" in text
+    for secret in (
+        API_KEY,
+        BODY,
+        PHONE,
+        OTHER_PHONE,
+        DEVICE_ID,
+        OTHER_DEVICE_ID,
+        "Different body text",
+        "9999",
+        "1042",
+    ):
+        assert secret not in text
+
+
+@pytest.mark.parametrize("body", ["Hello [name]", "Hello {name}", "Hello {{name}}", "Hi [ code ]"])
+def test_send_template_placeholders_rejected_before_http(body: str) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return json_response(201, make_message())
+
+    with make_client(handler) as client, pytest.raises(ValidationError) as excinfo:
+        client.send_message(PHONE, body, "order-1042")
+
+    assert calls == 0
+    assert "exact preview is impossible" in str(excinfo.value)
+    assert "Hello" not in str(excinfo.value)
+    assert "Hi " not in str(excinfo.value)
+
+
+def test_send_plain_unmatched_braces_allowed() -> None:
+    body = "Use a { brace without its partner, or a ] bracket."
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return json_response(201, make_message(body=body))
+
+    with make_client(handler) as client:
+        result = client.send_message(PHONE, body, "order-1042")
+
+    assert result.message.body == body
+
+
+@pytest.mark.parametrize("exc_type", [httpx.ConnectError, httpx.ConnectTimeout])
+def test_send_connect_failures_not_retried_and_no_usable_response(
+    exc_type: type[httpx.RequestError],
+) -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise exc_type(f"cannot connect {API_KEY} {BODY} {PHONE}", request=request)
+
+    with make_client(handler, sleep=sleeps.append) as client:
+        with pytest.raises(NetworkError) as excinfo:
+            client.send_message(PHONE, BODY, "order-1042", metadata={"orderId": "secret-tag"})
+
+    text = str(excinfo.value)
+    assert calls == 1
+    assert sleeps == []
+    assert "Could not connect to TxtFlow" in text
+    assert "No usable response was received" in text
+    assert "outcome is unknown" not in text
+    for secret in (API_KEY, BODY, PHONE, "secret-tag", "cannot connect"):
+        assert secret not in text
+
+
+@pytest.mark.parametrize(
+    "exc_type",
+    [httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError],
+)
+def test_send_post_transmission_transport_errors_are_not_retried_and_mark_unknown(
+    exc_type: type[httpx.RequestError],
+) -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise exc_type(f"connection dropped {API_KEY} {BODY} {PHONE}", request=request)
+
+    with make_client(handler, sleep=sleeps.append) as client:
+        with pytest.raises(NetworkError) as excinfo:
+            client.send_message(PHONE, BODY, "order-1042", metadata={"orderId": "secret-tag"})
+
+    text = str(excinfo.value)
+    assert calls == 1
+    assert sleeps == []
+    assert "outcome is unknown" in text
+    assert "Do not switch keys" in text
+    assert "exact same recipient, body, and idempotency key" in text
+    assert "Could not connect" not in text
+    for secret in (API_KEY, BODY, PHONE, "secret-tag", "connection dropped"):
+        assert secret not in text
+
+
+def test_send_error_envelope_redacts_phone_metadata_body_and_key() -> None:
+    raw_to = "+1 (555) 010-0001"
+    metadata_value = "secret-tag-1042"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return error_response(
+            400,
+            "bad_request",
+            f"Rejected {API_KEY} phone {PHONE} raw {raw_to} body {BODY} meta {metadata_value}",
+        )
+
+    with make_client(handler) as client, pytest.raises(ApiError) as excinfo:
+        client.send_message(
+            raw_to,
+            BODY,
+            "order-1042",
+            metadata={"orderId": metadata_value},
+        )
+
+    text = str(excinfo.value)
+    for secret in (API_KEY, BODY, PHONE, raw_to, metadata_value):
+        assert secret not in text
+    assert "[redacted]" in text
+
+
+def test_send_422_real_error_envelope_fields_parsed_and_redacted() -> None:
+    payload = {
+        "error": {
+            "code": "validation_error",
+            "message": "Request validation failed.",
+            "fields": {
+                "to": f"Invalid phone {PHONE} with {API_KEY}",
+                "metadata": f"Bad value {BODY} secret-tag-1042",
+                "count": 5,
+            },
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return json_response(422, payload)
+
+    with make_client(handler) as client, pytest.raises(ApiError) as excinfo:
+        client.send_message(
+            PHONE,
+            BODY,
+            "order-1042",
+            metadata={"orderId": "secret-tag-1042"},
+        )
+
+    error = excinfo.value
+    assert error.status_code == 422
+    assert error.code == "validation_error"
+    assert "Request validation failed." in error.message
+    assert "to: Invalid phone [redacted]" in error.message
+    assert "metadata: Bad value [redacted]" in error.message
+    assert "count" not in error.message
+    for secret in (API_KEY, BODY, PHONE, "secret-tag-1042"):
+        assert secret not in error.message
+
+
+def test_send_422_real_error_fields_are_capped() -> None:
+    fields = {f"field{i}": f"Problem {i} " + "x" * 200 for i in range(8)}
+    payload = {
+        "error": {
+            "code": "validation_error",
+            "message": "Request validation failed.",
+            "fields": fields,
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return json_response(422, payload)
+
+    with make_client(handler) as client, pytest.raises(ApiError) as excinfo:
+        client.send_message(PHONE, BODY, "order-1042")
+
+    assert len(excinfo.value.message) <= 300
+    assert "field0" in excinfo.value.message
+    assert "field5" not in excinfo.value.message
+
+
+@pytest.mark.parametrize(
+    "retry_after",
+    ["1e999", "nan", "Mon, 99 Jan 9999 99:99:99 GMT", "Mon, 01 Jan 10000 00:00:00 GMT"],
+)
+def test_send_429_unusable_retry_after_variants_fall_back_to_backoff(retry_after: str) -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return error_response(
+                429,
+                "too_many_requests",
+                "Rate limit exceeded.",
+                headers={"Retry-After": retry_after},
+            )
+        return json_response(201, make_message())
+
+    with make_client(handler, sleep=sleeps.append) as client:
+        client.send_message(PHONE, BODY, "order-1042")
+
+    assert calls == 2
+    assert sleeps == [1.0]
+
+
+def test_send_429_retry_after_date_overflow_falls_back_to_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def overflow(_raw: str) -> Any:
+        raise OverflowError("date overflow")
+
+    monkeypatch.setattr(client_module, "parsedate_to_datetime", overflow)
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return error_response(
+                429,
+                "too_many_requests",
+                "Rate limit exceeded.",
+                headers={"Retry-After": "Mon, 01 Jan 9999 00:00:00 GMT"},
+            )
+        return json_response(201, make_message())
+
+    with make_client(handler, sleep=sleeps.append) as client:
+        client.send_message(PHONE, BODY, "order-1042")
+
+    assert calls == 2
+    assert sleeps == [1.0]
+
+
+def test_send_429_retry_after_date_subtraction_overflow_falls_back_to_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class OverflowTZ(tzinfo):
+        def utcoffset(self, dt: Any) -> Any:
+            raise OverflowError("tz overflow")
+
+        def dst(self, dt: Any) -> Any:
+            return timedelta(0)
+
+        def tzname(self, dt: Any) -> str:
+            return "BAD"
+
+    when = datetime(9999, 1, 1, tzinfo=OverflowTZ())
+    monkeypatch.setattr(client_module, "parsedate_to_datetime", lambda _raw: when)
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return error_response(
+                429,
+                "too_many_requests",
+                "Rate limit exceeded.",
+                headers={"Retry-After": "Mon, 01 Jan 9999 00:00:00 GMT"},
+            )
+        return json_response(201, make_message())
+
+    with make_client(handler, sleep=sleeps.append) as client:
+        client.send_message(PHONE, BODY, "order-1042")
+
+    assert calls == 2
+    assert sleeps == [1.0]
+
+
+def test_send_blocked_when_read_only_before_http() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return json_response(201, make_message())
+
+    config = make_config(read_only=True)
+    with make_client(handler, config=config) as client:
+        with pytest.raises(ConfigError) as excinfo:
+            client.send_message(PHONE, BODY, "order-1042")
+
+    assert calls == 0
+    assert "TXTFLOW_READ_ONLY" in str(excinfo.value)
+    assert BODY not in str(excinfo.value)
+    assert API_KEY not in str(excinfo.value)

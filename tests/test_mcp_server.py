@@ -21,10 +21,12 @@ from tests.support import (
     error_response,
     json_response,
     make_client,
+    make_config,
     make_message,
     request_json,
 )
 from txtflow_cli.mcp_server import mcp
+from txtflow_cli.models import Message
 
 EXPECTED_TOOLS = {
     "txtflow_doctor",
@@ -33,6 +35,20 @@ EXPECTED_TOOLS = {
     "txtflow_get_message",
     "txtflow_wait_for_message",
 }
+OTHER_PHONE = "+15550100099"
+SENSITIVE_MESSAGE_KEYS = {
+    "body",
+    "metadata",
+    "phoneNumber",
+    "deviceId",
+    "deviceName",
+    "occurredAt",
+    "retryOfId",
+}
+
+
+def minimal(message: dict[str, Any]) -> dict[str, Any]:
+    return Message.from_api(message).to_status_dict()
 
 
 def list_tools():
@@ -91,36 +107,88 @@ class TestToolRegistration:
         for phrase in (
             "real sms",
             "paired android phone",
-            "explicit owner approval",
-            "exact recipient",
+            "explicit per-call owner approval",
+            "exact previewed recipient",
             "exact body",
+            "idempotency key",
+            "device and metadata",
             "one recipient only",
             "never bulk",
             "scheduled",
             "use preview first",
             "status 'sent' is not delivered",
+            "annotations are hints only",
+            "cannot prove approval",
+            "txtflow_read_only",
+            "without body, metadata, phone number or device fields",
         ):
             assert phrase in send
 
         preview = by_name["txtflow_preview_message"].lower()
         assert "makes no network call" in preview
         assert "sends no sms" in preview
+        assert "sensitive" in preview
+        assert "approving owner" in preview
+        assert "template placeholders" in preview
 
         get = by_name["txtflow_get_message"].lower()
         assert "read-only" in get
         assert "status 'sent' is not delivered" in get
         assert "failurecode" in get
+        assert "without body, metadata, phone number or device fields" in get
 
         wait = by_name["txtflow_wait_for_message"].lower()
         assert "read-only" in wait
         assert "status 'sent' is not delivered" in wait
         assert "between 5 and 300" in wait
+        assert "between 2 and 300" in wait
         assert "never sends or retries an sms" in wait
+        assert "without body, metadata, phone number or device fields" in wait
 
         doctor = by_name["txtflow_doctor"].lower()
         assert "/api/health" in doctor
         assert "sends no sms" in doctor
         assert "never returns the api key" in doctor
+        assert "read access only" in doctor
+        assert "messages:write" in doctor
+        assert "only http 404" in doctor
+
+    def test_every_tool_has_official_annotations_and_titles(self) -> None:
+        by_name = {tool.name: tool for tool in list_tools()}
+
+        expected_read_only = {
+            "txtflow_doctor": ("TxtFlow Doctor", True),
+            "txtflow_preview_message": ("Preview TxtFlow Message", False),
+            "txtflow_get_message": ("Get TxtFlow Message Status", True),
+            "txtflow_wait_for_message": ("Wait for TxtFlow Message", True),
+        }
+        for name, (title, open_world) in expected_read_only.items():
+            annotations = by_name[name].annotations
+            assert annotations is not None, name
+            assert annotations.title == title
+            assert by_name[name].title == title
+            assert annotations.read_only_hint is True
+            assert annotations.destructive_hint is False
+            assert annotations.idempotent_hint is True
+            assert annotations.open_world_hint is open_world
+            wire = annotations.model_dump(by_alias=True, exclude_none=True)
+            assert wire["readOnlyHint"] is True
+            assert wire["destructiveHint"] is False
+
+        send = by_name["txtflow_send_message"]
+        annotations = send.annotations
+        assert annotations is not None
+        assert annotations.title == "Send TxtFlow SMS"
+        assert send.title == "Send TxtFlow SMS"
+        assert annotations.read_only_hint is False
+        assert annotations.destructive_hint is True
+        assert annotations.idempotent_hint is True
+        assert annotations.open_world_hint is True
+        wire = annotations.model_dump(by_alias=True, exclude_none=True)
+        assert wire["readOnlyHint"] is False
+        assert wire["destructiveHint"] is True
+        assert wire["idempotentHint"] is True
+        assert wire["openWorldHint"] is True
 
 
 class TestPreviewTool:
@@ -166,6 +234,21 @@ class TestPreviewTool:
             "metadata": None,
         }
 
+    def test_preview_works_when_read_only_env_enabled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TXTFLOW_READ_ONLY", "1")
+        result = call_tool_json(
+            "txtflow_preview_message",
+            {
+                "to": PHONE,
+                "body": BODY,
+                "idempotency_key": "order-1042",
+            },
+        )
+        assert result["to"] == PHONE
+        assert result["body"] == BODY
+
     def test_preview_invalid_input_raises_safe_tool_error(self) -> None:
         secret_body = "Your OTP is 445566"
         with pytest.raises(ToolError) as excinfo:
@@ -183,6 +266,20 @@ class TestPreviewTool:
         )
         assert "7 to 15 digits" in via_protocol
         assert secret_body not in via_protocol
+
+    @pytest.mark.parametrize(
+        "body",
+        ["Hello [name]", "Hello {name}", "Hello {{name}}"],
+    )
+    def test_preview_template_placeholder_raises_safe_tool_error(self, body: str) -> None:
+        secret_body = f"Your OTP {body} is 998877"
+        via_protocol = call_tool_error(
+            "txtflow_preview_message",
+            {"to": PHONE, "body": secret_body, "idempotency_key": "k1"},
+        )
+        assert "exact preview is impossible" in via_protocol
+        assert "Your OTP" not in via_protocol
+        assert "998877" not in via_protocol
 
 
 class TestDoctorTool:
@@ -253,6 +350,47 @@ class TestDoctorTool:
         assert result["auth"]["status"] == 401
         assert API_KEY not in json.dumps(result)
 
+    def test_doctor_with_read_only_env_still_works(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/health":
+                return json_response(200, {"status": "ok"})
+            return error_response(404, "not_found", "Message not found.")
+
+        from txtflow_cli.client import doctor_from_env
+
+        monkeypatch.setattr(
+            mcp_module,
+            "doctor_from_env",
+            lambda: doctor_from_env(
+                env={
+                    "TXTFLOW_BASE_URL": BASE_URL,
+                    "TXTFLOW_API_KEY": API_KEY,
+                    "TXTFLOW_READ_ONLY": "1",
+                },
+                transport=httpx.MockTransport(handler),
+            ),
+        )
+        result = call_tool_json("txtflow_doctor", {})
+        assert result["ok"] is True
+        assert result["auth"]["ok"] is True
+
+    @pytest.mark.parametrize(
+        "base_url", ["http://[::1", "https://127.0.0.1:bad", "https://example.com:abc"]
+    )
+    def test_doctor_invalid_url_returns_structured_failure(
+        self, monkeypatch: pytest.MonkeyPatch, base_url: str
+    ) -> None:
+        monkeypatch.setenv("TXTFLOW_BASE_URL", base_url)
+        monkeypatch.setenv("TXTFLOW_API_KEY", API_KEY)
+        result = mcp_module.txtflow_doctor()
+        assert result["ok"] is False
+        assert result["baseUrl"] is None
+        assert result["config"]["ok"] is False
+        assert result["health"]["skipped"] is True
+        assert result["auth"]["skipped"] is True
+        assert API_KEY not in json.dumps(result)
+        assert "UnexpectedToolError" not in json.dumps(result)
+
 
 class TestSendTool:
     def test_send_tool_sends_normalized_request_and_returns_result(
@@ -272,9 +410,14 @@ class TestSendTool:
             metadata={"orderId": "1042"},
         )
         assert result == {
-            "message": make_message(),
+            "message": minimal(make_message()),
             "replayed": False,
+            "idempotencyKey": "order-1042",
         }
+        assert SENSITIVE_MESSAGE_KEYS.isdisjoint(result["message"])
+        assert BODY not in json.dumps(result)
+        assert PHONE not in json.dumps(result)
+        assert "orderId" not in json.dumps(result)
         assert len(captured) == 1
         request = captured[0]
         assert request.method == "POST"
@@ -301,9 +444,142 @@ class TestSendTool:
             },
         )
         assert result == {
-            "message": make_message(status="delivered"),
+            "message": minimal(make_message(status="delivered")),
             "replayed": True,
+            "idempotencyKey": "order-1042",
         }
+        assert SENSITIVE_MESSAGE_KEYS.isdisjoint(result["message"])
+        assert BODY not in json.dumps(result)
+        assert PHONE not in json.dumps(result)
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"phoneNumber": OTHER_PHONE},
+            {"body": "Different body"},
+            {"deviceId": "11111111-2222-4333-8444-555555555555"},
+            {"metadata": {"source": "api", "orderId": "9999"}},
+        ],
+    )
+    def test_send_tool_replay_mismatch_is_safe_tool_error(
+        self, monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any]
+    ) -> None:
+        other_device = "11111111-2222-4333-8444-555555555555"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            payload = make_message(
+                deviceId=DEVICE_ID,
+                metadata={"source": "api", "orderId": "1042"},
+            )
+            payload.update(overrides)
+            return json_response(200, payload)
+
+        install_client(monkeypatch, handler)
+        with pytest.raises(ToolError) as excinfo:
+            mcp_module.txtflow_send_message(
+                PHONE,
+                BODY,
+                "order-1042",
+                device_id=DEVICE_ID,
+                metadata={"orderId": "1042"},
+            )
+        text = str(excinfo.value)
+        assert "already used for a different message" in text
+        assert "No new SMS was sent" in text
+        assert "do not reuse this key" in text
+        for secret in (
+            API_KEY,
+            BODY,
+            PHONE,
+            OTHER_PHONE,
+            DEVICE_ID,
+            other_device,
+            "Different body",
+            "9999",
+            "1042",
+        ):
+            assert secret not in text
+
+    def test_send_tool_201_mismatch_is_safe_tool_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = "Different body"
+            return json_response(201, make_message(body=body))
+
+        install_client(monkeypatch, handler)
+        with pytest.raises(ToolError) as excinfo:
+            mcp_module.txtflow_send_message(PHONE, BODY, "order-1042")
+        text = str(excinfo.value)
+        assert "does not match the request" in text
+        assert "Check TxtFlow before retrying with the same idempotency key" in text
+        for secret in (API_KEY, BODY, PHONE, "Different body"):
+            assert secret not in text
+
+    @pytest.mark.parametrize("body", ["Hello [name]", "Hello {name}", "Hello {{name}}"])
+    def test_send_tool_template_placeholder_is_safe_tool_error(
+        self, monkeypatch: pytest.MonkeyPatch, body: str
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("HTTP should not be called")
+
+        install_client(monkeypatch, handler)
+        secret_body = f"Your OTP {body} is 998877"
+        via_protocol = call_tool_error(
+            "txtflow_send_message",
+            {"to": PHONE, "body": secret_body, "idempotency_key": "order-1042"},
+        )
+        assert "exact preview is impossible" in via_protocol
+        assert "Your OTP" not in via_protocol
+        assert "998877" not in via_protocol
+
+    def test_send_tool_blocked_when_read_only_env_enabled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def forbid_send(*args: Any, **kwargs: Any) -> None:
+            raise AssertionError("no HTTP call should happen in read-only mode")
+
+        monkeypatch.setenv("TXTFLOW_BASE_URL", BASE_URL)
+        monkeypatch.setenv("TXTFLOW_API_KEY", API_KEY)
+        monkeypatch.setenv("TXTFLOW_READ_ONLY", "1")
+        monkeypatch.setattr(httpx.Client, "send", forbid_send)
+        with pytest.raises(ToolError) as excinfo:
+            mcp_module.txtflow_send_message(PHONE, BODY, "order-1042")
+        text = str(excinfo.value)
+        assert "TXTFLOW_READ_ONLY" in text
+        assert "real SMS sends are disabled" in text
+        assert API_KEY not in text
+        assert BODY not in text
+
+        via_protocol = call_tool_error(
+            "txtflow_send_message",
+            {"to": PHONE, "body": BODY, "idempotency_key": "order-1042"},
+        )
+        assert "TXTFLOW_READ_ONLY" in via_protocol
+        assert BODY not in via_protocol
+
+    @pytest.mark.parametrize(
+        "base_url",
+        ["http://[::1", "https://127.0.0.1:bad", "https://example.com:abc"],
+    )
+    def test_send_tool_invalid_base_url_is_safe_tool_error(
+        self, monkeypatch: pytest.MonkeyPatch, base_url: str
+    ) -> None:
+        def forbid_send(*args: Any, **kwargs: Any) -> None:
+            raise AssertionError("no HTTP call should happen with an invalid URL")
+
+        monkeypatch.setenv("TXTFLOW_BASE_URL", base_url)
+        monkeypatch.setenv("TXTFLOW_API_KEY", API_KEY)
+        monkeypatch.setattr(httpx.Client, "send", forbid_send)
+        with pytest.raises(ToolError) as excinfo:
+            mcp_module.txtflow_send_message(PHONE, BODY, "order-1042")
+        text = str(excinfo.value)
+        assert "TXTFLOW_BASE_URL" in text
+        assert "Traceback" not in text
+        assert "InvalidURL" not in text
+        assert "UnexpectedToolError" not in text
+        assert API_KEY not in text
+        assert BODY not in text
 
     def test_send_tool_invalid_input_does_not_build_client(
         self, monkeypatch: pytest.MonkeyPatch
@@ -398,7 +674,11 @@ class TestGetTool:
 
         install_client(monkeypatch, handler)
         result = mcp_module.txtflow_get_message(MESSAGE_ID.upper())
-        assert result == {"message": payload, "timedOut": False}
+        assert result == {"message": minimal(payload), "timedOut": False}
+        assert SENSITIVE_MESSAGE_KEYS.isdisjoint(result["message"])
+        assert BODY not in json.dumps(result)
+        assert PHONE not in json.dumps(result)
+        assert "orderId" not in json.dumps(result)
         assert len(captured) == 1
         request = captured[0]
         assert request.method == "GET"
@@ -420,7 +700,16 @@ class TestGetTool:
 
         install_client(monkeypatch, handler)
         result = call_tool_json("txtflow_get_message", {"message_id": MESSAGE_ID})
-        assert result == {"message": payload, "timedOut": False}
+        assert result == {"message": minimal(payload), "timedOut": False}
+        assert SENSITIVE_MESSAGE_KEYS.isdisjoint(result["message"])
+
+    def test_get_tool_works_in_read_only_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return json_response(200, make_message(status="delivered"))
+
+        install_client(monkeypatch, handler, config=make_config(read_only=True))
+        result = mcp_module.txtflow_get_message(MESSAGE_ID)
+        assert result["message"]["status"] == "delivered"
 
     def test_get_tool_invalid_uuid_does_not_build_client(
         self, monkeypatch: pytest.MonkeyPatch
@@ -481,6 +770,7 @@ class TestWaitTool:
         )
         assert result["timedOut"] is False
         assert result["message"]["status"] == "delivered"
+        assert SENSITIVE_MESSAGE_KEYS.isdisjoint(result["message"])
         assert calls == ["queued", "sent", "delivered"]
         assert sleeps == [5.0, 5.0]
 
@@ -529,7 +819,8 @@ class TestWaitTool:
         )
         assert result["timedOut"] is True
         assert result["message"]["status"] == "sent"
-        assert calls == ["sent", "sent", "sent", "sent"]
+        assert SENSITIVE_MESSAGE_KEYS.isdisjoint(result["message"])
+        assert calls == ["sent", "sent", "sent"]
         assert sleeps == [5.0, 5.0, 2.0]
         assert clock.now == 12.0
 
@@ -553,7 +844,22 @@ class TestWaitTool:
         )
         assert result["timedOut"] is False
         assert result["message"]["status"] == "delivered"
+        assert SENSITIVE_MESSAGE_KEYS.isdisjoint(result["message"])
         assert sleeps == [2.0]
+
+    def test_wait_tool_works_in_read_only_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        clock = FakeClock()
+        calls: list[str] = []
+        sleeps: list[float] = []
+        install_client(
+            monkeypatch,
+            _wait_handler(["delivered"], calls),
+            clock=clock,
+            sleeps=sleeps,
+            config=make_config(read_only=True),
+        )
+        result = mcp_module.txtflow_wait_for_message(MESSAGE_ID)
+        assert result["message"]["status"] == "delivered"
 
     @pytest.mark.parametrize(
         ("kwargs", "expected"),
@@ -562,9 +868,10 @@ class TestWaitTool:
             ({"timeout_seconds": 0}, "greater than 0"),
             ({"timeout_seconds": -1}, "greater than 0"),
             ({"timeout_seconds": 300.1}, "between 5 and 300"),
-            ({"interval_seconds": 0.1}, "between 0.5 and 300"),
+            ({"interval_seconds": 0.5}, "between 2 and 300"),
+            ({"interval_seconds": 1.9}, "between 2 and 300"),
             ({"interval_seconds": 0}, "greater than 0"),
-            ({"interval_seconds": 301}, "between 0.5 and 300"),
+            ({"interval_seconds": 301}, "between 2 and 300"),
         ],
     )
     def test_wait_tool_rejects_out_of_range_timing_before_client(
@@ -580,9 +887,12 @@ class TestWaitTool:
         with pytest.raises(ToolError, match=expected):
             mcp_module.txtflow_wait_for_message(MESSAGE_ID, **kwargs)
 
-    @pytest.mark.parametrize("timeout", [5, 300])
-    def test_wait_tool_accepts_timeout_boundaries(
-        self, monkeypatch: pytest.MonkeyPatch, timeout: float
+    @pytest.mark.parametrize(
+        ("timeout", "interval"),
+        [(5, 2), (300, 300), (120, 5)],
+    )
+    def test_wait_tool_accepts_timeout_and_interval_boundaries(
+        self, monkeypatch: pytest.MonkeyPatch, timeout: float, interval: float
     ) -> None:
         clock = FakeClock()
         calls: list[str] = []
@@ -595,7 +905,7 @@ class TestWaitTool:
         result = mcp_module.txtflow_wait_for_message(
             MESSAGE_ID,
             timeout_seconds=timeout,
-            interval_seconds=5,
+            interval_seconds=interval,
         )
         assert result["timedOut"] is False
         assert calls == ["delivered"]

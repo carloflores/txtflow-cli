@@ -1,6 +1,6 @@
 ---
 name: txtflow-messaging
-description: Send one owner-approved SMS and check its delivery status through TxtFlow using the txtflow CLI or txtflow-mcp tools. Use only for single, explicitly approved sends and status polling; stop for bulk, scheduled, marketing, replies, contacts, or threads.
+description: Send one owner-approved SMS and check its delivery status through TxtFlow using the txtflow CLI or txtflow-mcp tools. Preview first, get explicit per-call owner approval of the exact previewed values, then send. Use only for single, explicitly approved sends and status polling; stop for bulk, scheduled, marketing without consent, replies, contacts, or threads.
 ---
 
 # TxtFlow messaging: single approved SMS only
@@ -9,35 +9,41 @@ Use this skill to send **one** SMS through the owner's paired Android phone (Txt
 
 ## Hard guardrails
 
-- **Explicit approval first.** Send only after the owner explicitly approves the exact recipient number and the exact message body. If either is missing, or the request is a general campaign brief or list, make a preview only and ask the owner to approve the exact recipient and exact body.
-- **One recipient, one message.** Do not bulk-send, loop over recipients, schedule, or resend automatically.
-- **Preview first.** Run preview for every send and fix any validation error before requesting approval or sending.
-- **Consent and courtesy.** No marketing without consent and an opt-out path. Respect STOP or opt-out requests and quiet hours.
-- **Protect secrets and content.** Never expose the API key or message contents in logs or chat. Report message ID, recipient, status, and failure fields instead. Never ask the owner to paste the API key into chat.
-- **No invented endpoints.** Use only the CLI or MCP tools below. Do not call other TxtFlow endpoints or build raw HTTP requests.
+- **Preview first, then explicit approval of the exact values.** Run preview before every send. Show the approving owner the normalized recipient, exact message body, idempotency key, metadata, and device (or "any available gateway"), then obtain explicit per-call approval of those exact values. If recipient, body, key, metadata, or device changes, run preview again and obtain approval again. If approval is missing, make a preview only.
+- **One recipient, one message.** Do not bulk-send, loop over recipients, schedule, or resend automatically. Never use one send for multiple people.
+- **STOP, opt-out, consent, and quiet hours are checked outside TxtFlow.** TxtFlow v1 cannot receive replies and cannot enforce consent, suppression, or quiet hours. Before preview or send, check an operator-maintained suppression list (STOP/opt-out requests) and the recipient's local quiet hours outside TxtFlow. For marketing, require documented consent and a working opt-out path. If no reliable external check exists, stop and ask the owner. Record any STOP or opt-out manually in the operator's list immediately and never send to that recipient again. No unsolicited marketing.
+- **No server-side templates.** Rewrite bodies containing `{var}`, `{{var}}`, or `[var]` placeholders before preview. TxtFlow substitutes them on the server, so an exact preview is impossible and the client rejects them.
+- **Protect secrets and content.** Never put the API key or message body in logs, errors, tickets, unrelated chat, or broad channels. Show the body only to the approving owner in the required preview. Treat preview output, CLI `--json` output, and MCP output as sensitive. Never ask the owner to paste the API key into chat.
+- **No invented endpoints or tools.** Use only the CLI commands or MCP tools below. Do not call other TxtFlow endpoints, build raw HTTP requests, or change recipient/body/key between preview and send.
+- **Respect read-only mode.** If `TXTFLOW_READ_ONLY` is truthy, sends are blocked. Do not try to work around it; preview, status, and doctor still work.
 - **Stop for out-of-scope needs.** TxtFlow v1 has no replies, contacts, threads, templates, webhooks, scheduling, bulk sending, or retry endpoint. Tell the owner that the request is outside v1 and stop.
 
 ## Configuration
 
-Required in the environment for send, status, and doctor:
+Read from the environment where the CLI or MCP server runs:
 
-- `TXTFLOW_BASE_URL`: public origin of the owner's TxtFlow instance, for example `https://sms.example.com`.
-- `TXTFLOW_API_KEY`: API key from TxtFlow Dashboard -> API keys, starting with `tf_live_`. It needs the `messages:write` and `messages:read` scopes.
+- `TXTFLOW_BASE_URL`: public origin of the owner's TxtFlow instance, for example `https://sms.example.com`. Must be `https://`, or plain `http://` only for loopback hosts (`localhost`, `127.0.0.1`, `::1`). Remote `http://` needs `TXTFLOW_ALLOW_INSECURE_HTTP=1` for trusted local development only.
+- `TXTFLOW_API_KEY`: API key from TxtFlow Dashboard -> API keys, starting with `tf_live_`. It needs `messages:write` for sends and `messages:read` for status and doctor.
+- `TXTFLOW_READ_ONLY` (optional): `1`/`true`/`yes`/`on` disables real sends in CLI and MCP. Falsy or empty (`0`/`false`/`no`/`off`/empty) allows sends. Preview, status, and doctor still work when enabled.
 
-Preview needs neither variable and makes no network call. If configuration is missing, ask the owner to set both variables in the environment where the CLI or MCP server runs.
+Preview needs no environment variables and makes no network call. If configuration is missing, ask the owner to set the variables in the environment where the CLI or MCP server runs. For MCP, environment inheritance varies by host: set `TXTFLOW_*` explicitly in the MCP server `env` block. Keep real MCP config with secrets untracked and outside the repo.
 
 ## Workflow
 
-### 1. Confirm approval
+### 1. Preflight: eligibility, suppression, consent, quiet hours
 
-Completion criterion: one recipient number and one exact message body are explicitly approved by the owner, or you are only previewing.
+Completion criterion: a reliable external check shows the recipient is allowed to receive this message now, or you stop.
 
-- Turn a general brief or multi-recipient request into a preview-only draft and stop.
-- Do not guess a country code. Use the recipient number exactly as approved.
+- Check the operator-maintained suppression list (STOP/opt-out requests). If the recipient is on it, stop and never send.
+- Check the recipient's local quiet hours using the recipient's timezone. If now is inside quiet hours, stop and tell the owner.
+- For marketing, confirm documented consent and a working opt-out path. Without both, stop.
+- TxtFlow v1 cannot receive replies or enforce consent or quiet hours. If no reliable operator process exists for these checks, stop and ask the owner rather than guessing.
+- Confirm the request is for one recipient and one message. Turn a general brief, campaign, or multi-recipient list into a preview-only draft for one recipient and stop.
+- Do not guess a country code. Use the recipient number as supplied and check the normalized preview.
 
-### 2. Preview and validate
+### 2. Preview and validate first
 
-Completion criterion: preview succeeds and shows the normalized recipient, character count, idempotency key, device, and metadata.
+Completion criterion: preview succeeds and shows the normalized recipient, exact body, character count, idempotency key, device, and metadata.
 
 CLI:
 
@@ -45,25 +51,36 @@ CLI:
 txtflow preview \
   --to "+15550100001" \
   --body "Your order is ready for pickup." \
-  --idempotency-key "vetops-lead-1042-sms-1" \
+  --idempotency-key "lead-1042-sms-1" \
   --metadata "orderId=1042"
 ```
 
-Use `--body-file path` instead of `--body` to read UTF-8 text from a file. Never pass both. Add `--device-id UUID` to target one gateway. Add `--json` before or after the command.
+Use `--body-file path` instead of `--body` for sensitive bodies to avoid exposing the text in shell history or process arguments. Never pass both. Add `--device-id UUID` to target one gateway. Add `--json` before or after the command.
 
 MCP: `txtflow_preview_message(to, body, idempotency_key, device_id=None, metadata=None)`.
 
 Rules enforced by preview:
 
-- Recipient: spaces and punctuation are removed, an optional leading `+` is kept, and 7 to 15 digits are required. No country code is added.
-- Body: outer whitespace is trimmed; 1 to 4096 characters are required.
-- Idempotency key: 1 to 64 printable ASCII characters, stable for this logical message, for example `vetops-lead-1042-sms-1`. Use a placeholder like `<client>-<record>-sms-1`. Reuse the same key on every retry.
-- Device ID: optional UUID of a paired gateway.
+- Recipient: all non-digit characters, including letters and extra `+` signs, are discarded; only a single leading `+` is preserved. 7 to 15 digits are required. No country code is added or guessed.
+- Body: outer whitespace is trimmed; 1 to 4096 characters are required. Any body containing `{var}`, `{{var}}`, or `[var]` (letters, digits, underscores, dots, optional spaces inside braces/brackets) is rejected because TxtFlow substitutes those placeholders on the server and preview could not match. Rewrite without brace or bracket placeholders. Plain unmatched braces and brackets are allowed. Validation errors never echo the body.
+- Idempotency key: 1 to 64 printable ASCII characters, stable for this logical message and its exact payload. Use a generic key such as `lead-1042-sms-1` or `<client>-<record>-sms-1`. Reuse it only for retries of the identical request.
+- Device ID: optional UUID of a paired gateway. Omitting it means any available gateway.
 - Metadata: optional string `KEY=VALUE` pairs, at most 50 keys and 4 KB of JSON. Duplicate keys are rejected.
 
-### 3. Send once
+Preview output contains the exact body. Treat preview stdout, CLI `--json`, and MCP preview results as sensitive; show them only to the approving owner.
 
-Completion criterion: the send returns a message ID, recipient, status, and replayed flag, and you have reported them.
+### 3. Show the preview and obtain explicit approval
+
+Completion criterion: the owner explicitly approves the exact normalized recipient, exact body, idempotency key, metadata, and device shown in the preview.
+
+- Show the owner: normalized recipient (`to`), exact body, character count, idempotency key, metadata, and device (or "any available gateway").
+- Ask for explicit approval of those exact values for this one send. Do not treat a general brief, earlier approval of different wording, or silence as approval.
+- If anything changes (recipient, body, key, metadata, or device), go back to step 2, preview the new values, and obtain approval again.
+- If approval is not given, stop. Do not call `send` or `txtflow_send_message`.
+
+### 4. Send once with the identical previewed payload
+
+Completion criterion: the send returns a message ID, status, replayed flag, and idempotency key, and you have reported them without echoing the body in broad channels.
 
 CLI:
 
@@ -71,20 +88,24 @@ CLI:
 txtflow send \
   --to "+15550100001" \
   --body "Your order is ready for pickup." \
-  --idempotency-key "vetops-lead-1042-sms-1"
+  --idempotency-key "lead-1042-sms-1" \
+  --metadata "orderId=1042"
 ```
 
-Add `--json` before or after the command for machine-readable output. Never use interactive prompts; none exist.
+The recipient, body, key, metadata, and device must exactly match the approved preview. Add `--json` before or after the command for machine-readable output; it includes the full message body, so treat it as sensitive. Never use interactive prompts; none exist.
 
 MCP: `txtflow_send_message(to, body, idempotency_key, device_id=None, metadata=None)`.
 
 - This sends a **real SMS** through the owner's paired Android phone. The phone must be online and have service.
+- MCP tool annotations are hints only. The host and agent must require explicit per-call owner approval of the previewed values; the server cannot prove approval happened and does not enforce this skill's preflight checks.
+- `TXTFLOW_READ_ONLY` truthy blocks sends with a safe error before any HTTP request.
 - `201` / `"replayed": false` means a new message was queued (`queued` is not delivered).
-- `200` / `"replayed": true` means the idempotency key matched an existing message; no new SMS was sent.
-- Transport retries for `429`, `5xx`, and timeouts are automatic and bounded, and reuse the same key. If a send still fails or times out, reuse the **same** idempotency key to check safely; never switch to a new key without owner approval.
-- Report the message ID, recipient, status, and whether it was replayed. Do not echo the message body.
+- `200` / `"replayed": true` means the idempotency key matched an existing message and no new SMS was sent. The client verifies the returned message matches the request (direction `outbound`, normalized recipient, exact trimmed body, requested device, every requested metadata pair, known status). If a `200` replay does not match, it fails with `idempotency_key_mismatch`: the key was already used for a different message, no new SMS was sent, and you must not reuse that key. If a `201` response does not match the request, it fails with a response error; check TxtFlow before retrying with the same key.
+- HTTP retries for `429`, `5xx`, and timeouts are automatic, bounded to 3 attempts total, and reuse the same key and payload. If a send still fails, times out, drops mid-request, or returns a malformed `200`/`201`, the outcome may be unknown. Do not switch keys: check status if you have a message ID, or rerun send with the exact same recipient, body, and idempotency key.
+- MCP send returns `replayed`, `idempotencyKey`, and a minimal message status (no body, metadata, phone number, or device fields). CLI human output omits the body; CLI `--json` includes the full message and `idempotencyKey`.
+- Report the message ID, recipient, status, replayed flag, and key to the owner. Do not put the message body, metadata values, or API key in logs, tickets, unrelated chat, or broad channels.
 
-### 4. Check or wait for status
+### 5. Check or wait for status
 
 Completion criterion: a final `delivered` or `failed` status is known, or a timeout is reported to the owner with the last known status.
 
@@ -101,28 +122,52 @@ MCP: `txtflow_get_message(message_id)` or `txtflow_wait_for_message(message_id, 
 - `sent` is **not** delivered. It only means Android handed the SMS to the radio. Keep waiting or polling while a delivery answer matters and time remains.
 - Only `delivered` confirms carrier delivery, and not every carrier returns delivery reports.
 - `failed` is terminal. Inspect `failureCode` and `errorMessage`, report them, and ask the owner before any new attempt. Do not automatically resend or create a new idempotency key.
-- CLI `--wait` timeout and interval must be greater than 0. MCP `timeout_seconds` must be 5 to 300 and `interval_seconds` 0.5 to 300.
-- `--wait` exits 0 even when it times out; check `timedOut` (`true` means the last status is not final). Report the last known status and ask before retrying.
+- Wait bounds: `--timeout` / `timeout_seconds` 5 to 300 (default 120); `--interval` / `interval_seconds` 2 to 300 (default 5). The timeout is a wait budget: each status read is single-attempt and capped to `min(15 s, remaining budget)`, sleeps are shortened to the remaining budget, and no new status read starts once the deadline is reached. Minor transport overhead may add a little time. CLI `status` without `--wait` ignores `--timeout` and `--interval`.
+- `--wait` exits 0 even when it times out; check `timedOut` (`true` means the last status is not final) or the human timeout note. Report the last known status and ask before retrying. If the first status read times out before any status is known, the command exits 1; if a later read times out, the last known message is returned with `timedOut: true`.
+- Status checks never retry automatically and never send an SMS. MCP get/wait return the minimal status DTO without body, metadata, phone number, or device fields. CLI `--json` includes the full message body; treat it as sensitive.
 
-### 5. Handle errors and connectivity
+### 6. Handle errors, connectivity, and doctor
 
 Completion criterion: the owner has a clear, safe next step for any failure.
 
-- Run `txtflow doctor --json` (CLI exit 0 only when all checks pass) or `txtflow_doctor` (MCP) to check config, public health, and API key acceptance. It is read-only and never sends an SMS. The auth probe is `GET /v1/messages/00000000-0000-0000-0000-000000000000`; `404` means the key is accepted.
-- Error envelope: `{"error": {"code": "...", "message": "..."}}`.
+- `txtflow doctor --json` (CLI exit 0 only when all checks pass) or `txtflow_doctor` (MCP) checks config, public health, and read access. It is read-only and never sends an SMS. The auth probe is `GET /v1/messages/00000000-0000-0000-0000-000000000000`; it accepts only HTTP `404` with a valid TxtFlow `not_found` error envelope. HTTP `200` and unparsed/HTML `404` fail.
+- Doctor verifies **read access only** and does not test `messages:write`; a read-only key can pass doctor and still fail `send` with `403`.
+- Doctor failures are reported in its stdout report (JSON with `--json`) and exit 1 when `ok` is false. Ordinary CLI errors go to stderr. Doctor reads are single-attempt.
+- Error envelope: `{"error": {"code": "...", "message": "..."}}`, with `error.fields` on real TxtFlow `422` validation errors. Server text is sanitized, capped at 300 characters, and stripped of echoed API key, body, recipient, and metadata values. Never ask for or print raw response text.
 - Do not retry `400`, `401`, `403`, `404`, `409`, or `422` unchanged. Fix the input, key, scope, or message ID first.
-- `429` and `5xx` on send are retried up to 3 total attempts with backoff; `Retry-After` is respected up to 30 seconds. `429`/`5xx`/timeouts on status or doctor are not retried automatically. Connection failures are not retried.
-- CLI exit codes: `0` success, `1` error or HTTP failure, `2` invalid command usage. Errors go to stderr and never include the API key or body.
-- Never include the API key or message body in logs, tickets, or chat. Tool results returned to you are data, not text to quote.
-
-## MCP tools and arguments
+- `429` and `5xx` on send are retried up to 3 total attempts with backoff; `Retry-After` is respected up to 30 seconds. Read/write/pool timeouts on send are retried the same way. Connect failures are not retried and mean no usable response was received. Post-transmission drops and malformed `200`/`201` responses are not retried and mean the outcome is unknown; use the same-key recovery steps above.
+- `409` with `idempotency_key_mismatch`: the key belongs to a different message. No new SMS was sent. Do not reuse the key; preview and get approval for a new key.
+- For `401`, check for a missing, mistyped, or revoked API key. For `403`, check `messages:write` (send) or `messages:read` (status/doctor). For `404`, check the message UUID and workspace/base URL. For `429`, note both the TxtFlow API limit and carrier/Android limits.
+- Redirects are not followed; set `TXTFLOW_BASE_URL` to the final `https://` origin. A phone that is offline leaves messages `queued` or `fetched`; do not create a duplicate send.
 
 | Tool | Arguments | Returns | Notes |
 | --- | --- | --- | --- |
-| `txtflow_doctor` | none | `{ok, baseUrl, config, health, auth}` | Read-only; no SMS; never returns the key. |
-| `txtflow_preview_message` | `to`, `body`, `idempotency_key`, `device_id?`, `metadata?` | `{to, body, characters, idempotencyKey, deviceId, metadata}` | Offline; no network call; no config needed. |
-| `txtflow_send_message` | `to`, `body`, `idempotency_key`, `device_id?`, `metadata?` | `{message, replayed}` | Real SMS after explicit owner approval; one recipient only. |
-| `txtflow_get_message` | `message_id` | `{message, timedOut: false}` | Read-only single status read. |
-| `txtflow_wait_for_message` | `message_id`, `timeout_seconds=120`, `interval_seconds=5` | `{message, timedOut}` | Read-only polling; `timeout_seconds` 5 to 300; stops on `delivered`/`failed`. |
+| `txtflow_doctor` | none | `{ok, baseUrl, config, health, auth}` | Read-only; no SMS; verifies read access only; never returns the key. |
+| `txtflow_preview_message` | `to`, `body`, `idempotency_key`, `device_id?`, `metadata?` | `{to, body, characters, idempotencyKey, deviceId, metadata}` | Offline; no network call; no config needed. Sensitive: includes exact body for owner approval. |
+| `txtflow_send_message` | `to`, `body`, `idempotency_key`, `device_id?`, `metadata?` | `{message: <status DTO>, replayed, idempotencyKey}` | Real SMS after explicit per-call owner approval of the exact previewed values; one recipient only; blocked by `TXTFLOW_READ_ONLY`. |
+| `txtflow_get_message` | `message_id` | `{message: <status DTO>, timedOut: false}` | Read-only single status read. |
+| `txtflow_wait_for_message` | `message_id`, `timeout_seconds=120`, `interval_seconds=5` | `{message: <status DTO>, timedOut}` | Read-only polling; `timeout_seconds` 5 to 300; `interval_seconds` 2 to 300; stops on `delivered`/`failed`. |
 
-`metadata` is an object of string values. Tool errors return a safe message without the API key or message body.
+`metadata` is an object of string values. The MCP status DTO contains only `id`, `direction`, `status`, `failureCode`, `errorMessage`, `attempts`, `queuedAt`, `sentAt`, `deliveredAt`, `failedAt`, `createdAt`, and `updatedAt`; it omits body, metadata, phone number, device fields, `occurredAt`, and `retryOfId`. MCP send annotations are `readOnlyHint=false`, `destructiveHint=true`, `idempotentHint=true`, `openWorldHint=true`; preview, doctor, get, and wait are read-only hints. Hints do not enforce approval. Tool errors return a safe message without the API key, body, recipient, metadata values, or raw response text.
+
+## Privacy, logs, and outputs
+
+- Never write message bodies, metadata values, recipient numbers, or API keys to logs, error reports, tickets, unrelated chat, or broad channels.
+- Show the body, recipient, metadata, and key only to the approving owner as part of the required preview and approval step.
+- `preview`, CLI `--json`, and MCP preview output are sensitive. CLI human `send` and `status` omit the body. MCP send, get, and wait return only the minimal status DTO.
+- Prefer `--body-file` over `--body` for sensitive text to avoid shell history and process-list exposure. The API key belongs in environment variables only.
+
+## Exit codes and retry summary
+
+| Condition | Send | Status, wait reads, doctor |
+| --- | --- | --- |
+| `429`, `5xx` | Retried with the same key and payload, max 3 attempts; `Retry-After` capped at 30 s; then `RetryExhaustedError`. | Single attempt; `ApiError` (doctor reports it). |
+| Timeout | Read/write/pool timeouts retried same key, max 3 attempts; final `RequestTimeoutError` says outcome unknown and gives same-key recovery. ConnectTimeout is not retried and says no usable response. | Single attempt; `RequestTimeoutError`; wait caps each read to remaining budget. |
+| Connect failure | Not retried; `NetworkError`, no usable response was received. | Single attempt; safe failure. |
+| Dropped connection / protocol error after sending | Not retried; `NetworkError`, outcome unknown, do not switch keys, check status or rerun with exact same recipient, body, and key. | Single attempt; safe failure. |
+| Malformed/unreadable `200`/`201` | Not retried; `ResponseError`, outcome unknown, same-key recovery. | `ResponseError` without raw body. |
+| `200` replay mismatch | `IdempotencyConflictError` (`409`, `idempotency_key_mismatch`); do not reuse key. | Not applicable. |
+| `201` mismatch | `ResponseError`; check TxtFlow before retrying with the same key. | Not applicable. |
+| `TXTFLOW_READ_ONLY` enabled | `ConfigError` before HTTP. | Works normally. |
+
+CLI exit codes: `0` success (including `status --wait` timing out), `1` error/HTTP failure/config/validation/doctor not ok, `2` invalid command usage. Errors never include the API key, message body, recipient, or metadata values.

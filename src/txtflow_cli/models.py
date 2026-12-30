@@ -8,6 +8,7 @@ from typing import Any
 
 from .errors import ResponseError
 
+KNOWN_STATUSES = frozenset({"queued", "fetched", "sent", "delivered", "failed"})
 TERMINAL_STATUSES = frozenset({"delivered", "failed"})
 
 
@@ -116,6 +117,24 @@ class Message:
             "metadata": dict(self.metadata) if self.metadata is not None else None,
         }
 
+    def to_status_dict(self) -> dict[str, Any]:
+        """Return a minimal status DTO without body, metadata, phone or device fields."""
+
+        return {
+            "id": self.id,
+            "direction": self.direction,
+            "status": self.status,
+            "failureCode": self.failure_code,
+            "errorMessage": self.error_message,
+            "attempts": self.attempts,
+            "queuedAt": self.queued_at,
+            "sentAt": self.sent_at,
+            "deliveredAt": self.delivered_at,
+            "failedAt": self.failed_at,
+            "createdAt": self.created_at,
+            "updatedAt": self.updated_at,
+        }
+
 
 @dataclass(frozen=True)
 class SendResult:
@@ -123,9 +142,27 @@ class SendResult:
 
     message: Message
     replayed: bool
+    idempotency_key: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"message": self.message.to_dict(), "replayed": self.replayed}
+        data: dict[str, Any] = {
+            "message": self.message.to_dict(),
+            "replayed": self.replayed,
+        }
+        if self.idempotency_key is not None:
+            data["idempotencyKey"] = self.idempotency_key
+        return data
+
+    def to_status_dict(self) -> dict[str, Any]:
+        """Return the minimal status DTO used by MCP tools."""
+
+        data: dict[str, Any] = {
+            "message": self.message.to_status_dict(),
+            "replayed": self.replayed,
+        }
+        if self.idempotency_key is not None:
+            data["idempotencyKey"] = self.idempotency_key
+        return data
 
 
 @dataclass(frozen=True)
@@ -137,3 +174,8 @@ class WaitResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {"message": self.message.to_dict(), "timedOut": self.timed_out}
+
+    def to_status_dict(self) -> dict[str, Any]:
+        """Return the minimal status DTO used by MCP tools."""
+
+        return {"message": self.message.to_status_dict(), "timedOut": self.timed_out}
