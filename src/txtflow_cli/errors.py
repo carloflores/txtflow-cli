@@ -22,6 +22,10 @@ class ConfigError(TxtFlowError):
     """Missing or invalid environment configuration."""
 
 
+class OnboardingError(TxtFlowError):
+    """A safe CLI connect/disconnect flow failure."""
+
+
 class ValidationError(TxtFlowError):
     """Invalid local input. No request was sent."""
 

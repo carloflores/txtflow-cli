@@ -41,7 +41,12 @@ mcp = MCPServer(
         "Status 'sent' is not delivered. Never reveal the API key. Tool annotations are hints "
         "only; the host/agent must enforce the approval rule. Metadata key 'source' is reserved "
         "by TxtFlow and rejected; the API adds source=api internally. "
-        "TXTFLOW_READ_ONLY=1 disables sends."
+        "TXTFLOW_READ_ONLY=1 disables sends. Runtime connection settings use "
+        "TXTFLOW_BASE_URL and TXTFLOW_API_KEY when both are set non-empty (environment "
+        "overrides any saved profile). If only one of the two is present, even empty, "
+        "commands fail with a configuration error instead of using the saved profile; when "
+        "neither is present, the saved profile from `txtflow connect` is used. "
+        "connect and disconnect are CLI-only, not MCP tools."
     ),
 )
 
@@ -86,8 +91,10 @@ def _doctor_report() -> dict[str, Any]:
         "error envelope (error.code 'not_found' and a string message) is accepted for the auth "
         "probe; HTTP 200 and unparsed 404s fail. Sends no SMS. Verifies read access only: it "
         "does not test messages:write, so a read-only key can pass doctor and still fail send "
-        "with HTTP 403. Returns structured config, health and auth checks and never returns the "
-        "API key. Read-only tools are not blocked by TXTFLOW_READ_ONLY."
+        "with HTTP 403. Returns structured config, health and auth checks plus source "
+        "(environment, profile, or null) and readOnly (true when TXTFLOW_READ_ONLY is truthy or "
+        "the saved profile key is read-only), and never returns the API key. Read-only tools are "
+        "not blocked by TXTFLOW_READ_ONLY."
     ),
 )
 def txtflow_doctor() -> dict[str, Any]:

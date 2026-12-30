@@ -69,7 +69,15 @@ class TestCommandSurface:
     def test_only_approved_commands_are_registered(self) -> None:
         command = get_command(app)
         assert command.name == "txtflow"
-        assert set(command.commands) == {"version", "doctor", "preview", "send", "status"}
+        assert set(command.commands) == {
+            "version",
+            "doctor",
+            "preview",
+            "send",
+            "status",
+            "connect",
+            "disconnect",
+        }
 
     def test_version_human_and_json_in_both_flag_positions(self) -> None:
         plain = runner.invoke(app, ["version"])

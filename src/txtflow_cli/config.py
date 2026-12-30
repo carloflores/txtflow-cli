@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .errors import ConfigError
+from .profiles import load_profile
 
 ENV_BASE_URL = "TXTFLOW_BASE_URL"
 ENV_API_KEY = "TXTFLOW_API_KEY"
@@ -74,6 +75,8 @@ class TxtFlowConfig:
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     read_only: bool = False
     allow_insecure_http: bool = False
+    read_only_scope: bool = False
+    source: str = "environment"
 
     def __post_init__(self) -> None:
         base_url = self.base_url.strip() if isinstance(self.base_url, str) else ""
@@ -131,7 +134,8 @@ class TxtFlowConfig:
         api_key = self.api_key.strip() if isinstance(self.api_key, str) else ""
         if not api_key:
             raise ConfigError(
-                "TXTFLOW_API_KEY is empty. Set it to the API key from your TxtFlow dashboard."
+                "TXTFLOW_API_KEY is empty. Set it to the API key from `txtflow connect` or "
+                "your TxtFlow dashboard."
             )
         if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in api_key):
             raise ConfigError(
@@ -150,6 +154,10 @@ class TxtFlowConfig:
 
         if not isinstance(self.read_only, bool):
             raise ConfigError("read_only must be true or false.")
+        if not isinstance(self.read_only_scope, bool):
+            raise ConfigError("read_only_scope must be true or false.")
+        if self.source not in {"environment", "profile"}:
+            raise ConfigError("source must be 'environment' or 'profile'.")
 
         object.__setattr__(self, "base_url", base_url)
         object.__setattr__(self, "api_key", api_key)
@@ -157,28 +165,56 @@ class TxtFlowConfig:
 
 
 def load_config(env: Mapping[str, str] | None = None) -> TxtFlowConfig:
-    """Load and validate the TXTFLOW_* environment configuration."""
+    """Load runtime configuration from the environment or the saved profile.
 
-    source = os.environ if env is None else env
-    base_url = (source.get(ENV_BASE_URL) or "").strip()
-    api_key = (source.get(ENV_API_KEY) or "").strip()
+    If either ``TXTFLOW_BASE_URL`` or ``TXTFLOW_API_KEY`` is present in the
+    environment (even if set to an empty string), both must be non-empty and
+    the environment is used exclusively. When neither variable is present in
+    the real process environment, the saved profile is loaded instead. Passing
+    an explicit ``env`` mapping keeps the original env-only behavior for tests
+    and callers that do not want disk/keychain access.
+    """
 
-    missing = [
-        name for name, value in ((ENV_BASE_URL, base_url), (ENV_API_KEY, api_key)) if not value
-    ]
-    if missing:
-        names = " and ".join(missing)
-        raise ConfigError(
-            f"Missing required configuration: {names}. Set {names} in the environment "
-            "(see .env.example)."
-        )
-
+    runtime = env is None
+    source = os.environ if runtime else env
+    raw_base_url = source.get(ENV_BASE_URL)
+    raw_api_key = source.get(ENV_API_KEY)
+    base_url = raw_base_url.strip() if isinstance(raw_base_url, str) else ""
+    api_key = raw_api_key.strip() if isinstance(raw_api_key, str) else ""
     read_only = parse_read_only(source.get(ENV_READ_ONLY))
     allow_insecure_http = (source.get(ENV_ALLOW_INSECURE_HTTP) or "").strip() == "1"
 
+    env_present = ENV_BASE_URL in source or ENV_API_KEY in source
+    if (not runtime) or env_present:
+        missing = [
+            name for name, value in ((ENV_BASE_URL, base_url), (ENV_API_KEY, api_key)) if not value
+        ]
+        if missing:
+            names = " and ".join(missing)
+            noun = "values" if len(missing) > 1 else "a non-empty value"
+            raise ConfigError(
+                f"Missing required configuration: {names}. Set {names} to {noun} in the "
+                "environment (see .env.example)."
+            )
+        return TxtFlowConfig(
+            base_url=base_url,
+            api_key=api_key,
+            read_only=read_only,
+            allow_insecure_http=allow_insecure_http,
+            source="environment",
+        )
+
+    profile = load_profile(source)
+    if profile is None:
+        raise ConfigError(
+            "Missing required configuration: TXTFLOW_BASE_URL and TXTFLOW_API_KEY. "
+            "Set both in the environment (see .env.example) or run `txtflow connect`."
+        )
     return TxtFlowConfig(
-        base_url=base_url,
-        api_key=api_key,
+        base_url=profile.server_url,
+        api_key=profile.secret,
         read_only=read_only,
         allow_insecure_http=allow_insecure_http,
+        read_only_scope=profile.read_only,
+        source="profile",
     )

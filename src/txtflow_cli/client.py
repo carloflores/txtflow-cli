@@ -10,6 +10,7 @@ Only three endpoints are ever used:
 from __future__ import annotations
 
 import math
+import os
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -19,7 +20,7 @@ from typing import Any
 
 import httpx
 
-from .config import TxtFlowConfig, load_config
+from .config import ENV_READ_ONLY, TxtFlowConfig, load_config, parse_read_only
 from .errors import (
     ApiError,
     ConfigError,
@@ -379,6 +380,12 @@ class TxtFlowClient:
                 "TXTFLOW_READ_ONLY is enabled: real SMS sends are disabled. Unset it or "
                 "set it to 0 only after explicit owner approval."
             )
+        if self._config.read_only_scope:
+            raise ConfigError(
+                "The saved profile uses a read-only API key (messages:read only), so sends "
+                "are disabled locally. Reconnect with `txtflow connect --scope read-write` "
+                "after `txtflow disconnect`, or use a read+write key in TXTFLOW_API_KEY."
+            )
 
         redact = self._send_redaction_values(request, to)
         url = f"{self._config.base_url}/v1/messages"
@@ -572,6 +579,8 @@ class TxtFlowClient:
         report: dict[str, Any] = {
             "ok": False,
             "baseUrl": self._config.base_url,
+            "source": self._config.source,
+            "readOnly": bool(self._config.read_only or self._config.read_only_scope),
             "config": {
                 "ok": True,
                 "status": None,
@@ -698,7 +707,7 @@ class TxtFlowClient:
         }
 
 
-def _config_error_report(error: ConfigError) -> dict[str, Any]:
+def _config_error_report(error: ConfigError, *, read_only: bool = False) -> dict[str, Any]:
     skipped = {
         "ok": False,
         "status": None,
@@ -708,6 +717,8 @@ def _config_error_report(error: ConfigError) -> dict[str, Any]:
     return {
         "ok": False,
         "baseUrl": None,
+        "source": None,
+        "readOnly": read_only,
         "config": {
             "ok": False,
             "status": None,
@@ -726,9 +737,14 @@ def doctor_from_env(
 ) -> dict[str, Any]:
     """Run ``doctor`` from environment configuration, reporting missing config safely."""
 
+    source = os.environ if env is None else env
+    try:
+        read_only = parse_read_only(source.get(ENV_READ_ONLY))
+    except ConfigError:
+        read_only = False
     try:
         config = load_config(env)
     except ConfigError as exc:
-        return _config_error_report(exc)
+        return _config_error_report(exc, read_only=read_only)
     with TxtFlowClient(config, transport=transport) as client:
         return client.doctor()

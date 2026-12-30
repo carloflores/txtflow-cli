@@ -95,6 +95,49 @@ def install_client(
     monkeypatch.setattr(mcp_module, "_build_client", build)
 
 
+class TestProfileResolverInMcp:
+    def test_mcp_build_client_uses_saved_profile_and_env_wins(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import txtflow_cli.profiles as profiles
+
+        profiles.save_profile(
+            server_url="https://profile.txtflow.test",
+            workspace={
+                "id": "11111111-1111-4111-8111-111111111111",
+                "name": "Personal",
+                "role": "owner",
+            },
+            api_key={
+                "id": "22222222-2222-4222-8222-222222222222",
+                "name": "CLI key",
+                "prefix": "tf_live_prof",
+                "lastFour": "1234",
+                "scopes": ["messages:read"],
+            },
+            device=None,
+            created_at="2026-12-30T00:00:00Z",
+            secret="tf_live_profile_secret_1234567890",
+        )
+        client = mcp_module._build_client()
+        try:
+            assert client.base_url == "https://profile.txtflow.test"
+            assert client._config.source == "profile"
+            assert client._config.read_only_scope is True
+        finally:
+            client.close()
+
+        monkeypatch.setenv("TXTFLOW_BASE_URL", BASE_URL)
+        monkeypatch.setenv("TXTFLOW_API_KEY", API_KEY)
+        env_client = mcp_module._build_client()
+        try:
+            assert env_client.base_url == BASE_URL
+            assert env_client._config.source == "environment"
+            assert env_client._config.read_only_scope is False
+        finally:
+            env_client.close()
+
+
 class TestToolRegistration:
     def test_exactly_the_five_tools_are_registered(self) -> None:
         names = {tool.name for tool in list_tools()}

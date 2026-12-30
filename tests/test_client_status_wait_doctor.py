@@ -467,6 +467,8 @@ class TestDoctor:
         assert report == {
             "ok": True,
             "baseUrl": BASE_URL,
+            "source": "environment",
+            "readOnly": False,
             "config": {
                 "ok": True,
                 "status": None,
