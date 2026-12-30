@@ -218,7 +218,10 @@ def preview(
         typer.Option(
             "--metadata",
             metavar="KEY=VALUE",
-            help="Repeatable string metadata pair. Example: --metadata orderId=1042.",
+            help=(
+                "Repeatable string metadata pair. Example: --metadata orderId=1042. "
+                "Key 'source' is reserved by TxtFlow and rejected."
+            ),
         ),
     ] = None,
     json_output: JsonOption = False,
@@ -290,7 +293,10 @@ def send(
         typer.Option(
             "--metadata",
             metavar="KEY=VALUE",
-            help="Repeatable string metadata pair. Example: --metadata orderId=1042.",
+            help=(
+                "Repeatable string metadata pair. Example: --metadata orderId=1042. "
+                "Key 'source' is reserved by TxtFlow and rejected."
+            ),
         ),
     ] = None,
     json_output: JsonOption = False,
@@ -331,7 +337,9 @@ def status(
         bool,
         typer.Option(
             "--wait",
-            help="Poll until delivered or failed, or until the wait budget (--timeout) runs out.",
+            help=(
+                "Poll until delivered or failed, or until the polling budget (--timeout) runs out."
+            ),
         ),
     ] = False,
     timeout: Annotated[
@@ -339,8 +347,8 @@ def status(
         typer.Option(
             "--timeout",
             help=(
-                "Wait budget in seconds with --wait (5 to 300, default 120). "
-                "Ignored without --wait."
+                "Polling budget in seconds with --wait (5 to 300, default 120). Not a hard "
+                "wall-clock deadline. Ignored without --wait."
             ),
         ),
     ] = DEFAULT_WAIT_TIMEOUT_SECONDS,

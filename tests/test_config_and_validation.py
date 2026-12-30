@@ -66,6 +66,12 @@ class TestConfig:
             "https://user:secret@txtflow.test",
             "https://txtflow.test?x=1",
             "https://txtflow.test#frag",
+            "https://txtflow.test?",
+            "https://txtflow.test#",
+            "https://txtflow.test/path?",
+            "https://txtflow.test/path#",
+            "http://127.0.0.1:8000?",
+            "http://localhost:8000#",
             "https://txt flow.test",
             "http://[::1",
             "https://127.0.0.1:bad",
@@ -203,8 +209,16 @@ class TestConfig:
 
     @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), float("-inf"), True])
     def test_timeout_must_be_finite_and_positive(self, timeout: float) -> None:
-        with pytest.raises(ConfigError):
+        with pytest.raises(ConfigError) as excinfo:
             TxtFlowConfig(base_url=BASE_URL, api_key=API_KEY, timeout_seconds=timeout)
+        assert str(excinfo.value) == "timeout_seconds must be a finite number greater than zero."
+
+    @pytest.mark.parametrize("timeout", [10**400, -(10**400)])
+    def test_huge_integer_timeout_raises_safe_config_error_not_overflow(self, timeout: int) -> None:
+        with pytest.raises(ConfigError) as excinfo:
+            TxtFlowConfig(base_url=BASE_URL, api_key=API_KEY, timeout_seconds=timeout)  # type: ignore[arg-type]
+        assert str(excinfo.value) == "timeout_seconds must be a finite number greater than zero."
+        assert "OverflowError" not in str(excinfo.value)
 
 
 class TestPhoneNormalization:
@@ -358,6 +372,21 @@ class TestMessageDeviceAndMetadataValidation:
         with pytest.raises(ValidationError):
             validate_metadata(["not", "a", "mapping"])  # type: ignore[arg-type]
 
+    @pytest.mark.parametrize("value", ["cli", "api", "secret-tag-998877", ""])
+    def test_metadata_rejects_reserved_source_key_without_echoing_value(self, value: str) -> None:
+        with pytest.raises(ValidationError) as excinfo:
+            validate_metadata({"source": value})
+        message = str(excinfo.value)
+        assert message == "Metadata key 'source' is reserved by TxtFlow and cannot be supplied."
+        if value:
+            assert value not in message
+
+    def test_metadata_allows_keys_that_only_contain_source_as_a_substring(self) -> None:
+        assert validate_metadata({"sourceId": "cli", "campaignSource": "api"}) == {
+            "sourceId": "cli",
+            "campaignSource": "api",
+        }
+
     def test_metadata_json_size_matches_api_ascii_encoding(self) -> None:
         # ensure_ascii=True in the API means each non-ASCII character costs 6 bytes.
         value = "é" * 680  # 680 * 6 = 4080, plus {"k":"..."} overhead = 4088
@@ -369,12 +398,27 @@ class TestMessageDeviceAndMetadataValidation:
     def test_parse_metadata_options(self) -> None:
         assert parse_metadata_options(None) is None
         assert parse_metadata_options([]) is None
-        assert parse_metadata_options(["orderId=1042", "source= api "]) == {
+        assert parse_metadata_options(["orderId=1042", "campaign= spring "]) == {
             "orderId": "1042",
-            "source": "api",
+            "campaign": "spring",
         }
         assert parse_metadata_options(["token=a=b"]) == {"token": "a=b"}
         assert parse_metadata_options([" key = value "]) == {"key": "value"}
+
+    @pytest.mark.parametrize(
+        "item",
+        ["source=cli", " source = secret-tag-998877 ", "source="],
+    )
+    def test_parse_metadata_options_rejects_reserved_source_without_echoing_value(
+        self, item: str
+    ) -> None:
+        with pytest.raises(ValidationError) as excinfo:
+            parse_metadata_options([item])
+        message = str(excinfo.value)
+        assert "reserved by TxtFlow" in message
+        assert "source" in message
+        assert "cli" not in message
+        assert "secret-tag-998877" not in message
 
     @pytest.mark.parametrize(
         "items",
@@ -430,6 +474,19 @@ class TestSendRequestAndTimings:
             "deviceId": None,
             "metadata": None,
         }
+
+    def test_build_send_request_rejects_reserved_source_metadata(self) -> None:
+        with pytest.raises(ValidationError) as excinfo:
+            build_send_request(
+                PHONE,
+                "Hello",
+                "key-1",
+                metadata={"orderId": "1042", "source": "secret-tag-998877"},
+            )
+        message = str(excinfo.value)
+        assert "reserved by TxtFlow" in message
+        assert "secret-tag-998877" not in message
+        assert "1042" not in message
 
     @pytest.mark.parametrize("value", [1, 0.5, 120.0])
     def test_positive_seconds_accepted(self, value: float) -> None:

@@ -23,6 +23,9 @@ MAX_BODY_CHARS = 4096
 MAX_IDEMPOTENCY_KEY_CHARS = 64
 MAX_METADATA_KEYS = 50
 MAX_METADATA_BYTES = 4096
+# TxtFlow's public send endpoint always overwrites payload["source"] = "api",
+# so a client-supplied "source" key could never match on replay.
+RESERVED_METADATA_KEYS = frozenset({"source"})
 MIN_WAIT_TIMEOUT_SECONDS = 5.0
 MAX_WAIT_TIMEOUT_SECONDS = 300.0
 DEFAULT_WAIT_TIMEOUT_SECONDS = 120.0
@@ -125,7 +128,12 @@ def validate_device_id(value: str | None) -> str | None:
 
 
 def validate_metadata(metadata: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """Validate optional metadata (at most 50 string keys and 4 KB of JSON)."""
+    """Validate optional metadata (at most 50 string keys and 4 KB of JSON).
+
+    TxtFlow reserves the ``source`` key on public sends and sets it to ``api``
+    internally, so client-supplied ``source`` is rejected without echoing its
+    value.
+    """
 
     if metadata is None:
         return None
@@ -135,6 +143,10 @@ def validate_metadata(metadata: Mapping[str, Any] | None) -> dict[str, Any] | No
     for key, value in metadata.items():
         if not isinstance(key, str) or not key.strip():
             raise ValidationError("Metadata keys must be non-empty strings.")
+        if key in RESERVED_METADATA_KEYS:
+            raise ValidationError(
+                f"Metadata key '{key}' is reserved by TxtFlow and cannot be supplied."
+            )
         if not isinstance(value, str):
             raise ValidationError("Metadata values must be strings.")
         result[key] = value

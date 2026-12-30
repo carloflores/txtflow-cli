@@ -34,10 +34,14 @@ mcp = MCPServer(
         "sends after explicit per-call owner approval of the exact previewed recipient, body, "
         "idempotency key, device and metadata, and for read-only status checks. Preview first "
         "and re-preview if anything changes. Never bulk, schedule, or resend automatically. "
-        "Check the operator's STOP/opt-out suppression list and the recipient's local quiet "
-        "hours outside TxtFlow first; v1 cannot receive replies or enforce consent/quiet hours. "
+        "TxtFlow itself can receive inbound SMS and dashboard replies, but this CLI/MCP and "
+        "TxtFlow's public API v1 cannot read replies, contacts, or threads. Check the "
+        "operator's STOP/opt-out suppression list and the recipient's local quiet hours "
+        "outside this tool first; this server cannot enforce consent or quiet hours. "
         "Status 'sent' is not delivered. Never reveal the API key. Tool annotations are hints "
-        "only; the host/agent must enforce the approval rule. TXTFLOW_READ_ONLY=1 disables sends."
+        "only; the host/agent must enforce the approval rule. Metadata key 'source' is reserved "
+        "by TxtFlow and rejected; the API adds source=api internally. "
+        "TXTFLOW_READ_ONLY=1 disables sends."
     ),
 )
 
@@ -108,7 +112,8 @@ def txtflow_doctor() -> dict[str, Any]:
         "Use preview first, then show the normalized recipient, exact body, key, device and "
         "metadata to the approving owner and obtain explicit approval of those exact values "
         "before calling txtflow_send_message. If anything changes, preview and re-approve. "
-        "Rejects server-side brace/bracket template placeholders. Output includes the body "
+        "Rejects server-side brace/bracket template placeholders and the reserved metadata "
+        "key 'source' (the API adds source=api internally). Output includes the body "
         "for owner approval; treat it as sensitive and show it only to the approving owner."
     ),
 )
@@ -146,11 +151,12 @@ def txtflow_preview_message(
         "Send ONE real SMS through the user's paired Android phone. Use preview first. Call "
         "only after explicit per-call owner approval of the exact previewed recipient, exact "
         "body, idempotency key, device and metadata; otherwise use txtflow_preview_message "
-        "only. The host/agent must obtain that approval: tool annotations are hints only and "
-        "this server cannot prove approval happened. One recipient only: never bulk, "
-        "scheduled, or automatic resends. Reuse the exact same idempotency_key and payload on "
-        "retries; a replay that does not match the request is rejected. Status 'sent' is not "
-        "delivered (it only means handed to the phone radio); confirm with "
+        "only. Metadata key 'source' is reserved by TxtFlow and rejected; the API adds "
+        "source=api internally. The host/agent must obtain that approval: tool annotations are "
+        "hints only and this server cannot prove approval happened. One recipient only: never "
+        "bulk, scheduled, or automatic resends. Reuse the exact same idempotency_key and "
+        "payload on retries; a replay that does not match the request is rejected. Status "
+        "'sent' is not delivered (it only means handed to the phone radio); confirm with "
         "txtflow_get_message or txtflow_wait_for_message. Blocked when TXTFLOW_READ_ONLY is "
         "truthy. Returns replayed, idempotencyKey and a minimal message status without body, "
         "metadata, phone number or device fields."
@@ -226,12 +232,17 @@ def txtflow_get_message(message_id: str) -> dict[str, Any]:
     ),
     description=(
         "Poll ONE TxtFlow message (read-only, sends no SMS) until status is delivered or "
-        "failed, or until the wait budget timeout_seconds runs out. timeout_seconds must be "
-        "between 5 and 300 (default 120); interval_seconds between 2 and 300 (default 5). "
-        "Minor transport overhead may add a little time. Status 'sent' is not delivered, so "
-        "waiting continues through 'sent'. Returns timedOut and the last known message as a "
-        "minimal status without body, metadata, phone number or device fields. Never sends or "
-        "retries an SMS; do not resend automatically after a timeout."
+        "failed, or until timeout_seconds runs out. timeout_seconds must be between 5 and 300 "
+        "(default 120); interval_seconds between 2 and 300 (default 5). timeout_seconds is a "
+        "polling budget, not a hard process deadline: the deadline gates sleeps and new poll "
+        "starts, and each status GET timeout is capped to the remaining budget, but httpx "
+        "applies that timeout per connect, read, write and pool phase, so wall-clock time can "
+        "exceed the polling budget. MCP hosts may cancel a tool call at their own timeout; "
+        "configure the host tool timeout above the chosen wait budget (max 300s) with margin. "
+        "Status 'sent' is not delivered, so waiting continues through 'sent'. Returns timedOut "
+        "and the last known message as a minimal status without body, metadata, phone number "
+        "or device fields. Never sends or retries an SMS; do not resend automatically after a "
+        "timeout."
     ),
 )
 def txtflow_wait_for_message(

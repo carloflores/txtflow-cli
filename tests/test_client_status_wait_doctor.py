@@ -729,6 +729,8 @@ class TestDoctor:
             "http://[::1",
             "https://127.0.0.1:bad",
             "https://example.com:abc",
+            "https://example.com?",
+            "https://example.com#",
             "http://txtflow.test",
         ],
     )

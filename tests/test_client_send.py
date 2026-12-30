@@ -24,6 +24,7 @@ from tests.support import (
     make_message,
     request_json,
 )
+from txtflow_cli.client import _sent_message_matches
 from txtflow_cli.errors import (
     ApiError,
     ConfigError,
@@ -34,6 +35,8 @@ from txtflow_cli.errors import (
     RetryExhaustedError,
     ValidationError,
 )
+from txtflow_cli.models import Message
+from txtflow_cli.validation import SendRequest
 
 OTHER_PHONE = "+15550100099"
 OTHER_DEVICE_ID = "11111111-2222-4333-8444-555555555555"
@@ -287,14 +290,24 @@ def test_send_429_exhausted_is_bounded_and_keeps_same_key() -> None:
             client.send_message(PHONE, BODY, "order-1042")
 
     error = excinfo.value
+    message = error.message
     assert error.status_code == 429
     assert error.code == "too_many_requests"
     assert error.attempts == 3
     assert error.retry_after == 2.0
-    assert "Gave up after 3 attempts" in error.message
+    assert "Rate limit exceeded. Please try again later." in message
+    assert "Gave up after 3 attempts (HTTP 429)." in message
+    assert "TxtFlow rate-limited this attempt." in message
+    assert (
+        "Wait before retrying with the exact same idempotency key and payload. Do not switch keys."
+        in message
+    )
+    assert "outcome is unknown" not in message
     assert len(captured) == 3
     assert sleeps == [2.0, 2.0]
     assert {request.headers["Idempotency-Key"] for request in captured} == {"order-1042"}
+    for secret in (API_KEY, BODY, PHONE):
+        assert secret not in message
 
 
 def test_send_5xx_retries_with_backoff_and_same_key() -> None:
@@ -336,8 +349,13 @@ def test_send_5xx_exhausted_bounded_same_key_and_no_raw_body() -> None:
     error = excinfo.value
     assert error.status_code == 500
     assert error.attempts == 3
-    assert "Gave up after 3 attempts" in error.message
+    assert "Gave up after 3 attempts (HTTP 500)." in error.message
     assert "TxtFlow server error (HTTP 500)." in error.message
+    assert (
+        "The outcome is unknown. Do not switch keys. Check the message status if you have a "
+        "message ID, or rerun send with the exact same recipient, body, and idempotency key."
+    ) in error.message
+    assert "rate-limited" not in error.message
     assert len(captured) == 3
     assert sleeps == [1.0, 2.0]
     assert {request.headers["Idempotency-Key"] for request in captured} == {"order-1042"}
@@ -507,6 +525,12 @@ def test_send_unexpected_2xx_not_retried() -> None:
             "idempotency_key": "k1",
             "metadata": {"count": 3},
         },
+        {
+            "to": PHONE,
+            "body": BODY,
+            "idempotency_key": "k1",
+            "metadata": {"source": "cli"},
+        },
     ],
 )
 def test_send_validation_failure_makes_no_request(kwargs: dict[str, Any]) -> None:
@@ -521,6 +545,125 @@ def test_send_validation_failure_makes_no_request(kwargs: dict[str, Any]) -> Non
         client.send_message(**kwargs)
 
     assert calls == 0
+
+
+@pytest.mark.parametrize("value", ["cli", "secret-tag-998877", "api"])
+def test_send_reserved_metadata_source_rejected_before_http_without_echo(value: str) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return json_response(201, make_message())
+
+    with make_client(handler) as client, pytest.raises(ValidationError) as excinfo:
+        client.send_message(
+            PHONE,
+            BODY,
+            "order-1042",
+            metadata={"orderId": "1042", "source": value},
+        )
+
+    message = str(excinfo.value)
+    assert calls == 0
+    assert message == "Metadata key 'source' is reserved by TxtFlow and cannot be supplied."
+    assert value not in message
+    assert "1042" not in message
+    assert BODY not in message
+
+
+@pytest.mark.parametrize("status_code", [200, 201])
+def test_reserved_source_metadata_blocked_before_http_is_not_a_200_201_mismatch(
+    status_code: int,
+) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        # Under the old behavior this response was a 200 replay conflict or a
+        # 201 response mismatch solely because TxtFlow owns source=api.
+        return json_response(
+            status_code,
+            make_message(metadata={"source": "api", "orderId": "1042"}),
+        )
+
+    with make_client(handler) as client:
+        with pytest.raises(ValidationError) as excinfo:
+            client.send_message(
+                PHONE,
+                BODY,
+                "order-1042",
+                metadata={"orderId": "1042", "source": "cli"},
+            )
+
+    text = str(excinfo.value)
+    assert calls == 0
+    assert isinstance(excinfo.value, ValidationError)
+    assert not isinstance(excinfo.value, (IdempotencyConflictError, ResponseError))
+    assert text == "Metadata key 'source' is reserved by TxtFlow and cannot be supplied."
+    assert "already used for a different message" not in text
+    assert "does not match the request" not in text
+    assert "cli" not in text
+    assert BODY not in text
+
+
+def test_send_and_replay_with_normal_metadata_when_api_adds_source_api() -> None:
+    captured: list[httpx.Request] = []
+    stored: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        key = request.headers["Idempotency-Key"]
+        if key in stored:
+            return json_response(200, stored[key])
+        payload = request_json(request)
+        assert payload["metadata"] == {"orderId": "1042"}
+        stored[key] = make_message(
+            metadata={"source": "api", **payload["metadata"]},
+        )
+        return json_response(201, stored[key])
+
+    with make_client(handler) as client:
+        first = client.send_message(
+            PHONE,
+            BODY,
+            "order-1042",
+            metadata={"orderId": "1042"},
+        )
+        replay = client.send_message(
+            PHONE,
+            BODY,
+            "order-1042",
+            metadata={"orderId": "1042"},
+        )
+
+    assert first.replayed is False
+    assert first.message.metadata == {"source": "api", "orderId": "1042"}
+    assert replay.replayed is True
+    assert replay.message.id == MESSAGE_ID
+    assert replay.message.metadata == {"source": "api", "orderId": "1042"}
+    assert len(captured) == 2
+    assert {request.headers["Idempotency-Key"] for request in captured} == {"order-1042"}
+    assert all(request_json(request)["metadata"] == {"orderId": "1042"} for request in captured)
+
+
+def test_sent_message_matches_ignores_reserved_source_defensively() -> None:
+    request = SendRequest(
+        to=PHONE,
+        body=BODY,
+        idempotency_key="order-1042",
+        metadata={"source": "cli", "orderId": "1042"},
+    )
+    message = Message.from_api(
+        make_message(metadata={"source": "api", "orderId": "1042", "extra": "ok"})
+    )
+    assert _sent_message_matches(request, message) is True
+
+    mismatched = Message.from_api(
+        make_message(metadata={"source": "api", "orderId": "9999", "extra": "ok"})
+    )
+    assert _sent_message_matches(request, mismatched) is False
 
 
 def test_send_replay_same_request_with_device_and_metadata_subset_succeeds() -> None:

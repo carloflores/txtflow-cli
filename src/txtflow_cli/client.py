@@ -33,6 +33,7 @@ from .models import KNOWN_STATUSES, TERMINAL_STATUSES, Message, SendResult, Wait
 from .validation import (
     DEFAULT_WAIT_INTERVAL_SECONDS,
     DEFAULT_WAIT_TIMEOUT_SECONDS,
+    RESERVED_METADATA_KEYS,
     SendRequest,
     build_send_request,
     validate_message_id,
@@ -51,6 +52,10 @@ MAX_ERROR_FIELDS = 5
 OUTCOME_UNKNOWN_GUIDANCE = (
     "Do not switch keys. Check the message status if you have a message ID, or rerun send "
     "with the exact same recipient, body, and idempotency key."
+)
+RATE_LIMIT_EXHAUSTED_GUIDANCE = (
+    "TxtFlow rate-limited this attempt. Wait before retrying with the exact same "
+    "idempotency key and payload. Do not switch keys."
 )
 
 CONNECT_FAILURE_MESSAGE = (
@@ -251,6 +256,10 @@ def _sent_message_matches(request: SendRequest, message: Message) -> bool:
         if not isinstance(message.metadata, Mapping):
             return False
         for key, value in request.metadata.items():
+            if key in RESERVED_METADATA_KEYS:
+                # Defensive only: validation rejects reserved keys, and the API
+                # owns their returned values (for example source=api).
+                continue
             if key not in message.metadata or message.metadata[key] != value:
                 return False
     return True
@@ -431,8 +440,13 @@ class TxtFlowClient:
                     delay = retry_after if retry_after is not None else _backoff_delay(attempt)
                     self._sleep(delay)
                     continue
+                guidance = (
+                    RATE_LIMIT_EXHAUSTED_GUIDANCE
+                    if status_code == 429
+                    else f"The outcome is unknown. {OUTCOME_UNKNOWN_GUIDANCE}"
+                )
                 raise RetryExhaustedError(
-                    f"{message} Gave up after {attempt} attempts (HTTP {status_code}).",
+                    f"{message} Gave up after {attempt} attempts (HTTP {status_code}). {guidance}",
                     status_code=status_code,
                     code=code,
                     attempts=attempt,
@@ -507,8 +521,11 @@ class TxtFlowClient:
 
         ``sent`` is not terminal: it only means Android handed the SMS to the
         radio. On timeout the last known message is returned with
-        ``timed_out=True``. No status GET starts after the deadline, and each
-        GET's timeout is capped to the remaining wait budget.
+        ``timed_out=True``. ``timeout_seconds`` is a polling budget, not a hard
+        process deadline: the deadline gates sleeps and new poll starts, and
+        each GET's timeout is capped to the remaining budget. httpx applies
+        that timeout per connect/read/write/pool phase, so wall-clock time can
+        exceed the polling budget.
         """
 
         canonical_id = validate_message_id(message_id)

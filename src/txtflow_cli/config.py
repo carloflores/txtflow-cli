@@ -95,7 +95,7 @@ class TxtFlowConfig:
             raise ConfigError("TXTFLOW_BASE_URL must be an http:// or https:// URL.")
         if parts.username is not None or parts.password is not None:
             raise ConfigError("TXTFLOW_BASE_URL must not include credentials.")
-        if parts.query or parts.fragment:
+        if "?" in base_url or "#" in base_url:
             raise ConfigError("TXTFLOW_BASE_URL must not include a query string or fragment.")
         try:
             host = parts.hostname
@@ -139,12 +139,13 @@ class TxtFlowConfig:
             )
 
         timeout = self.timeout_seconds
-        if (
-            isinstance(timeout, bool)
-            or not isinstance(timeout, (int, float))
-            or not math.isfinite(float(timeout))
-            or float(timeout) <= 0
-        ):
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise ConfigError("timeout_seconds must be a finite number greater than zero.")
+        try:
+            timeout_value = float(timeout)
+        except (OverflowError, ValueError, TypeError) as exc:
+            raise ConfigError("timeout_seconds must be a finite number greater than zero.") from exc
+        if not math.isfinite(timeout_value) or timeout_value <= 0:
             raise ConfigError("timeout_seconds must be a finite number greater than zero.")
 
         if not isinstance(self.read_only, bool):
@@ -152,7 +153,7 @@ class TxtFlowConfig:
 
         object.__setattr__(self, "base_url", base_url)
         object.__setattr__(self, "api_key", api_key)
-        object.__setattr__(self, "timeout_seconds", float(timeout))
+        object.__setattr__(self, "timeout_seconds", timeout_value)
 
 
 def load_config(env: Mapping[str, str] | None = None) -> TxtFlowConfig:

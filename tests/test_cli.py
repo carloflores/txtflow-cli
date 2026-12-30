@@ -113,7 +113,7 @@ class TestPreview:
                 "--metadata",
                 "orderId=1042",
                 "--metadata",
-                "source=cli",
+                "campaign=cli",
             ],
             env={},
         )
@@ -123,7 +123,7 @@ class TestPreview:
         assert f"Characters: {len(BODY)}" in result.stdout
         assert "Idempotency-Key: order-1042" in result.stdout
         assert f"Device: {DEVICE_ID}" in result.stdout
-        assert "Metadata: orderId=1042, source=cli" in result.stdout
+        assert "Metadata: orderId=1042, campaign=cli" in result.stdout
         assert f"    {BODY}" in result.stdout
 
     def test_preview_json_matches_documented_shape(self) -> None:
@@ -297,6 +297,44 @@ class TestPreview:
         assert "Your OTP" not in result.output
         assert "998877" not in result.output
 
+    @pytest.mark.parametrize(
+        "metadata_arg",
+        ["source=secret-tag-998877", " source = secret-tag-998877 ", "source=api"],
+    )
+    def test_preview_rejects_reserved_source_metadata_without_http_or_value_echo(
+        self, monkeypatch: pytest.MonkeyPatch, metadata_arg: str
+    ) -> None:
+        def forbid_client() -> None:
+            raise AssertionError("reserved metadata must fail before config or network")
+
+        def forbid_send(*args: Any, **kwargs: Any) -> None:
+            raise AssertionError("reserved metadata must make no HTTP request")
+
+        monkeypatch.setattr(cli_module, "_build_client", forbid_client)
+        monkeypatch.setattr(httpx.Client, "send", forbid_send)
+        result = runner.invoke(
+            app,
+            [
+                "preview",
+                "--to",
+                PHONE,
+                "--body",
+                BODY,
+                "--idempotency-key",
+                "order-1042",
+                "--metadata",
+                metadata_arg,
+            ],
+            env={},
+        )
+        assert result.exit_code == 1
+        assert (
+            "Metadata key 'source' is reserved by TxtFlow and cannot be supplied." in result.stderr
+        )
+        assert "secret-tag-998877" not in result.output
+        assert BODY not in result.output
+        assert "Traceback" not in result.output
+
 
 class TestSend:
     def test_send_human_output_with_mocked_transport(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -460,12 +498,47 @@ class TestSend:
         install_transport(monkeypatch, handler, sleep=sleeps.append)
         result = runner.invoke(app, valid_send_args(), env=VALID_ENV)
         assert result.exit_code == 1
-        assert "Gave up after 3 attempts" in result.stderr
+        assert "Gave up after 3 attempts (HTTP 503)." in result.stderr
+        assert (
+            "The outcome is unknown. Do not switch keys. Check the message status if you have a "
+            "message ID, or rerun send with the exact same recipient, body, and idempotency key."
+            in result.stderr
+        )
+        assert "rate-limited" not in result.stderr
         assert API_KEY not in result.output
         assert BODY not in result.output
         assert "raw server text" not in result.output
         assert calls == 3
         assert sleeps == [1.0, 2.0]
+
+    def test_send_429_exhausted_exit_1_safe_guidance(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = 0
+        sleeps: list[float] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return error_response(
+                429,
+                "too_many_requests",
+                f"Rate limit exceeded. {API_KEY} {BODY}",
+                headers={"Retry-After": "2"},
+            )
+
+        install_transport(monkeypatch, handler, sleep=sleeps.append)
+        result = runner.invoke(app, valid_send_args(), env=VALID_ENV)
+        assert result.exit_code == 1
+        assert "Gave up after 3 attempts (HTTP 429)." in result.stderr
+        assert "TxtFlow rate-limited this attempt." in result.stderr
+        assert (
+            "Wait before retrying with the exact same idempotency key and payload. "
+            "Do not switch keys."
+        ) in result.stderr
+        assert "outcome is unknown" not in result.stderr
+        assert API_KEY not in result.output
+        assert BODY not in result.output
+        assert calls == 3
+        assert sleeps == [2.0, 2.0]
 
     def test_send_missing_required_option_is_usage_error(self) -> None:
         result = runner.invoke(app, ["send", "--to", PHONE], env=VALID_ENV)
@@ -568,6 +641,80 @@ class TestSend:
         assert "Your OTP" not in result.output
         assert "998877" not in result.output
 
+    @pytest.mark.parametrize(
+        "metadata_arg",
+        ["source=secret-tag-998877", " source = secret-tag-998877 ", "source=api"],
+    )
+    def test_send_rejects_reserved_source_metadata_before_http_without_value_echo(
+        self, monkeypatch: pytest.MonkeyPatch, metadata_arg: str
+    ) -> None:
+        def forbid_client() -> None:
+            raise AssertionError("reserved metadata must fail before config or network")
+
+        def forbid_send(*args: Any, **kwargs: Any) -> None:
+            raise AssertionError("reserved metadata must make no HTTP request")
+
+        monkeypatch.setattr(cli_module, "_build_client", forbid_client)
+        monkeypatch.setattr(httpx.Client, "send", forbid_send)
+        result = runner.invoke(
+            app,
+            [
+                "send",
+                "--to",
+                PHONE,
+                "--body",
+                BODY,
+                "--idempotency-key",
+                "order-1042",
+                "--metadata",
+                metadata_arg,
+            ],
+            env=VALID_ENV,
+        )
+        assert result.exit_code == 1
+        assert (
+            "Metadata key 'source' is reserved by TxtFlow and cannot be supplied." in result.stderr
+        )
+        assert "secret-tag-998877" not in result.output
+        assert BODY not in result.output
+        assert API_KEY not in result.output
+        assert "Traceback" not in result.output
+
+    @pytest.mark.parametrize("status_code", [200, 201])
+    def test_send_reserved_source_never_reaches_200_or_201_mismatch(
+        self, monkeypatch: pytest.MonkeyPatch, status_code: int
+    ) -> None:
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return json_response(
+                status_code,
+                make_message(metadata={"source": "api", "orderId": "1042"}),
+            )
+
+        install_transport(monkeypatch, handler)
+        result = runner.invoke(
+            app,
+            valid_send_args(
+                "--metadata",
+                "orderId=1042",
+                "--metadata",
+                "source=cli",
+            ),
+            env=VALID_ENV,
+        )
+        assert result.exit_code == 1
+        assert (
+            "Metadata key 'source' is reserved by TxtFlow and cannot be supplied." in result.stderr
+        )
+        assert "already used for a different message" not in result.output
+        assert "does not match the request" not in result.output
+        assert "cli" not in result.output
+        assert BODY not in result.output
+        assert calls == 0
+
     def test_send_blocked_when_read_only_env_enabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def forbid_send(*args: Any, **kwargs: Any) -> None:
             raise AssertionError("no HTTP call should happen in read-only mode")
@@ -585,7 +732,14 @@ class TestSend:
         assert BODY not in result.output
 
     @pytest.mark.parametrize(
-        "base_url", ["http://[::1", "https://127.0.0.1:bad", "https://example.com:abc"]
+        "base_url",
+        [
+            "http://[::1",
+            "https://127.0.0.1:bad",
+            "https://example.com:abc",
+            "https://example.com?",
+            "https://example.com#",
+        ],
     )
     def test_send_invalid_base_url_is_safe_config_error_no_traceback(
         self, monkeypatch: pytest.MonkeyPatch, base_url: str
@@ -1034,7 +1188,13 @@ class TestDoctorCommand:
 
     @pytest.mark.parametrize(
         "base_url",
-        ["http://[::1", "https://127.0.0.1:bad", "https://example.com:abc"],
+        [
+            "http://[::1",
+            "https://127.0.0.1:bad",
+            "https://example.com:abc",
+            "https://example.com?",
+            "https://example.com#",
+        ],
     )
     def test_doctor_invalid_base_url_returns_safe_json_report_no_traceback(
         self, base_url: str

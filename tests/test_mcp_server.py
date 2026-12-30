@@ -100,6 +100,17 @@ class TestToolRegistration:
         names = {tool.name for tool in list_tools()}
         assert names == EXPECTED_TOOLS
 
+    def test_server_instructions_scope_reply_and_consent_limitations_correctly(self) -> None:
+        instructions = (mcp.instructions or "").lower()
+        assert "txtflow itself can receive inbound sms and dashboard replies" in instructions
+        assert (
+            "this cli/mcp and txtflow's public api v1 cannot read replies, contacts, or threads"
+            in instructions
+        )
+        assert "check the operator's stop/opt-out suppression list" in instructions
+        assert "outside this tool" in instructions
+        assert "cannot receive" not in instructions
+
     def test_descriptions_include_required_safety_language(self) -> None:
         by_name = {tool.name: (tool.description or "") for tool in list_tools()}
 
@@ -121,6 +132,8 @@ class TestToolRegistration:
             "cannot prove approval",
             "txtflow_read_only",
             "without body, metadata, phone number or device fields",
+            "metadata key 'source' is reserved by txtflow and rejected",
+            "the api adds source=api internally",
         ):
             assert phrase in send
 
@@ -130,6 +143,8 @@ class TestToolRegistration:
         assert "sensitive" in preview
         assert "approving owner" in preview
         assert "template placeholders" in preview
+        assert "reserved metadata" in preview
+        assert "the api adds source=api internally" in preview
 
         get = by_name["txtflow_get_message"].lower()
         assert "read-only" in get
@@ -142,6 +157,11 @@ class TestToolRegistration:
         assert "status 'sent' is not delivered" in wait
         assert "between 5 and 300" in wait
         assert "between 2 and 300" in wait
+        assert "polling budget" in wait
+        assert "not a hard process deadline" in wait
+        assert "per connect, read, write and pool phase" in wait
+        assert "host tool timeout" in wait
+        assert "max 300s" in wait
         assert "never sends or retries an sms" in wait
         assert "without body, metadata, phone number or device fields" in wait
 
@@ -281,6 +301,34 @@ class TestPreviewTool:
         assert "Your OTP" not in via_protocol
         assert "998877" not in via_protocol
 
+    @pytest.mark.parametrize("value", ["cli", "api", "secret-tag-998877"])
+    def test_preview_reserved_source_metadata_is_safe_tool_error_without_client(
+        self, monkeypatch: pytest.MonkeyPatch, value: str
+    ) -> None:
+        def forbid_client() -> None:
+            raise AssertionError("reserved metadata must fail before config or network")
+
+        monkeypatch.setattr(mcp_module, "_build_client", forbid_client)
+        arguments = {
+            "to": PHONE,
+            "body": BODY,
+            "idempotency_key": "order-1042",
+            "metadata": {"orderId": "1042", "source": value},
+        }
+        with pytest.raises(ToolError) as excinfo:
+            mcp_module.txtflow_preview_message(
+                to=PHONE,
+                body=BODY,
+                idempotency_key="order-1042",
+                metadata={"orderId": "1042", "source": value},
+            )
+        texts = [str(excinfo.value), call_tool_error("txtflow_preview_message", arguments)]
+        for text in texts:
+            assert "Metadata key 'source' is reserved by TxtFlow and cannot be supplied." in text
+            assert value not in text
+            assert BODY not in text
+            assert "1042" not in text
+
 
 class TestDoctorTool:
     def test_doctor_without_env_returns_structured_failure(self) -> None:
@@ -375,7 +423,14 @@ class TestDoctorTool:
         assert result["auth"]["ok"] is True
 
     @pytest.mark.parametrize(
-        "base_url", ["http://[::1", "https://127.0.0.1:bad", "https://example.com:abc"]
+        "base_url",
+        [
+            "http://[::1",
+            "https://127.0.0.1:bad",
+            "https://example.com:abc",
+            "https://example.com?",
+            "https://example.com#",
+        ],
     )
     def test_doctor_invalid_url_returns_structured_failure(
         self, monkeypatch: pytest.MonkeyPatch, base_url: str
@@ -533,6 +588,70 @@ class TestSendTool:
         assert "Your OTP" not in via_protocol
         assert "998877" not in via_protocol
 
+    @pytest.mark.parametrize("value", ["cli", "api", "secret-tag-998877"])
+    def test_send_reserved_source_metadata_is_safe_tool_error_without_client(
+        self, monkeypatch: pytest.MonkeyPatch, value: str
+    ) -> None:
+        def forbid_client() -> None:
+            raise AssertionError("reserved metadata must fail before config or network")
+
+        def forbid_send(*args: Any, **kwargs: Any) -> None:
+            raise AssertionError("reserved metadata must make no HTTP request")
+
+        monkeypatch.setattr(mcp_module, "_build_client", forbid_client)
+        monkeypatch.setattr(httpx.Client, "send", forbid_send)
+        arguments = {
+            "to": PHONE,
+            "body": BODY,
+            "idempotency_key": "order-1042",
+            "metadata": {"orderId": "1042", "source": value},
+        }
+        with pytest.raises(ToolError) as excinfo:
+            mcp_module.txtflow_send_message(
+                to=PHONE,
+                body=BODY,
+                idempotency_key="order-1042",
+                metadata={"orderId": "1042", "source": value},
+            )
+        texts = [str(excinfo.value), call_tool_error("txtflow_send_message", arguments)]
+        for text in texts:
+            assert "Metadata key 'source' is reserved by TxtFlow and cannot be supplied." in text
+            assert value not in text
+            assert BODY not in text
+            assert "1042" not in text
+            assert API_KEY not in text
+
+    @pytest.mark.parametrize("status_code", [200, 201])
+    def test_send_tool_reserved_source_never_reaches_200_or_201_mismatch(
+        self, monkeypatch: pytest.MonkeyPatch, status_code: int
+    ) -> None:
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return json_response(
+                status_code,
+                make_message(metadata={"source": "api", "orderId": "1042"}),
+            )
+
+        install_client(monkeypatch, handler)
+        text = call_tool_error(
+            "txtflow_send_message",
+            {
+                "to": PHONE,
+                "body": BODY,
+                "idempotency_key": "order-1042",
+                "metadata": {"orderId": "1042", "source": "cli"},
+            },
+        )
+        assert "Metadata key 'source' is reserved by TxtFlow and cannot be supplied." in text
+        assert "already used for a different message" not in text
+        assert "does not match the request" not in text
+        assert "cli" not in text
+        assert BODY not in text
+        assert calls == 0
+
     def test_send_tool_blocked_when_read_only_env_enabled(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -560,7 +679,13 @@ class TestSendTool:
 
     @pytest.mark.parametrize(
         "base_url",
-        ["http://[::1", "https://127.0.0.1:bad", "https://example.com:abc"],
+        [
+            "http://[::1",
+            "https://127.0.0.1:bad",
+            "https://example.com:abc",
+            "https://example.com?",
+            "https://example.com#",
+        ],
     )
     def test_send_tool_invalid_base_url_is_safe_tool_error(
         self, monkeypatch: pytest.MonkeyPatch, base_url: str
@@ -653,12 +778,51 @@ class TestSendTool:
         with pytest.raises(ToolError) as excinfo:
             mcp_module.txtflow_send_message(PHONE, BODY, "order-1042")
         text = str(excinfo.value)
-        assert "Gave up after 3 attempts" in text
+        assert "Gave up after 3 attempts (HTTP 503)." in text
+        assert (
+            "The outcome is unknown. Do not switch keys. Check the message status if you have a "
+            "message ID, or rerun send with the exact same recipient, body, and idempotency key."
+        ) in text
+        assert "rate-limited" not in text
         assert "raw" not in text
         assert API_KEY not in text
         assert BODY not in text
         assert calls == 3
         assert sleeps == [1.0, 2.0]
+
+    def test_send_tool_429_exhausted_is_safe_and_bounded_via_protocol(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = 0
+        sleeps: list[float] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return error_response(
+                429,
+                "too_many_requests",
+                f"Rate limit exceeded. {API_KEY} {BODY}",
+                headers={"Retry-After": "2"},
+            )
+
+        install_client(monkeypatch, handler, sleeps=sleeps)
+        text = call_tool_error(
+            "txtflow_send_message",
+            {"to": PHONE, "body": BODY, "idempotency_key": "order-1042"},
+        )
+        assert "Gave up after 3 attempts (HTTP 429)." in text
+        assert "TxtFlow rate-limited this attempt." in text
+        assert (
+            "Wait before retrying with the exact same idempotency key and payload. "
+            "Do not switch keys."
+        ) in text
+        assert "outcome is unknown" not in text
+        assert API_KEY not in text
+        assert BODY not in text
+        assert PHONE not in text
+        assert calls == 3
+        assert sleeps == [2.0, 2.0]
 
 
 class TestGetTool:
