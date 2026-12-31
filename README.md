@@ -1,8 +1,96 @@
+<div align="center">
+
 # txtflow-cli
 
-A local command-line tool and MCP stdio server for sending **single, approved SMS messages** through TxtFlow and checking their delivery status. TxtFlow sends SMS through the owner's paired Android phone.
+**One approved SMS at a time, from your terminal or AI agent.**
 
-This package is intentionally small and guarded: preview first, one recipient per send, a stable idempotency key, and read-only status checks.
+A local command-line tool and MCP stdio server for sending **single, approved SMS messages** through TxtFlow and checking their delivery status. TxtFlow sends SMS through your paired Android phone.
+
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![MCP stdio server](https://img.shields.io/badge/MCP-stdio%20server-6E56CF)](https://modelcontextprotocol.io/)
+[![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-0F766E)](pyproject.toml)
+[![Tests offline](https://img.shields.io/badge/tests-offline%20%C2%B7%20mocked-16A34A)](tests)
+
+**Preview first. Approve once. Send one. Check status.**
+
+</div>
+
+> [!IMPORTANT]
+> This tool sends real SMS through your paired phone. Preview the exact message, get explicit per-call approval for that recipient and content, and check status instead of resending. Read [Security and approval rules](#security-and-approval-rules) before your first real send.
+
+## Why txtflow-cli
+
+- **Guarded by design.** `preview` makes no network call and sends nothing. `send` sends one message to one recipient with a stable idempotency key, verifies replays against the original request, and never resends automatically after an unknown outcome.
+- **Two interfaces, one core.** Use the `txtflow` CLI directly or connect `txtflow-mcp` to an MCP host. Both share the same client, validation, and configuration.
+- **Dashboard-free setup.** `txtflow connect` logs in, creates a scoped API key (read-only by default), pairs a phone with a terminal QR or short code, and stores the key in your OS keychain when available.
+- **Honest statuses.** `queued`, `fetched`, `sent`, `delivered`, `failed`. `sent` means Android handed the SMS to the radio, not that it was delivered.
+
+```mermaid
+flowchart LR
+    A[txtflow CLI] --> C[TxtFlow API]
+    B["txtflow-mcp (MCP stdio server)"] --> C
+    C --> D[Paired Android phone]
+    D --> E[Recipient]
+```
+
+## Commands at a glance
+
+| Command | What it does |
+| --- | --- |
+| `txtflow connect` | Log in, create a scoped API key, pair a phone, save a local profile |
+| `txtflow doctor` | Check config, public health, and read access without sending anything |
+| `txtflow preview` | Validate and print the exact message offline |
+| `txtflow send` | Send **one real SMS** after explicit approval of the exact preview |
+| `txtflow status` | Read message status, optionally wait for `delivered` or `failed` |
+| `txtflow disconnect` | Revoke the saved key, unpair the device, remove local state |
+| `txtflow version` | Print the CLI version |
+
+## Quick start
+
+```bash
+# 1. Install from source
+git clone https://github.com/carloflores/txtflow-cli.git
+cd txtflow-cli
+uv sync --extra dev
+
+# 2. Connect your TxtFlow server and paired phone (interactive).
+#    Keys are read-only by default; --scope read-write enables sending.
+.venv/bin/txtflow connect --server https://sms.example.com --scope read-write
+
+# 3. Preview the exact message (offline, sends nothing)
+.venv/bin/txtflow preview \
+  --to "+1 (555) 010-0001" \
+  --body "Your order is ready for pickup." \
+  --idempotency-key lead-1042-sms-1
+
+# 4. After explicit approval of that exact preview, send it
+.venv/bin/txtflow send \
+  --to "+1 (555) 010-0001" \
+  --body "Your order is ready for pickup." \
+  --idempotency-key lead-1042-sms-1
+
+# 5. Check status with the returned message ID
+.venv/bin/txtflow status <message-id>
+```
+
+Prefer environment variables? Set both `TXTFLOW_BASE_URL` and `TXTFLOW_API_KEY` instead of using a saved profile. See [Configuration](#configuration) and [CLI usage](#cli-usage) for every option and output shape.
+
+## Contents
+
+- [Scope and limitations (v1)](#scope-and-limitations-v1)
+- [Requirements](#requirements)
+- [Install](#install)
+- [Configuration](#configuration)
+- [CLI usage](#cli-usage)
+- [JSON shapes and sensitive output](#json-shapes-and-sensitive-output)
+- [MCP stdio server](#mcp-stdio-server)
+- [Skill](#skill)
+- [Security and approval rules](#security-and-approval-rules)
+- [Error and retry behavior](#error-and-retry-behavior)
+- [Troubleshooting](#troubleshooting)
+- [Development, tests, and lint](#development-tests-and-lint)
+- [Project layout](#project-layout)
+- [Implementation notes](#implementation-notes)
 
 ## Scope and limitations (v1)
 
@@ -27,10 +115,14 @@ This package is intentionally small and guarded: preview first, one recipient pe
 
 ## Install
 
-With `uv` and the committed `uv.lock`:
+```bash
+git clone https://github.com/carloflores/txtflow-cli.git
+cd txtflow-cli
+```
+
+With `uv` and the committed `uv.lock` (recommended):
 
 ```bash
-cd txtflow-cli
 uv sync --extra dev
 ```
 
@@ -347,7 +439,8 @@ All JSON outputs go to stdout as pretty-printed UTF-8 JSON, and nothing else goe
 | `send` | `{"message": {...}, "replayed": bool, "idempotencyKey": str}` |
 | `status` | `{"message": {...}, "timedOut": bool}` |
 
-**Sensitive outputs:** `preview` (human and JSON), `send --json`, and `status --json` include the message body, and JSON outputs also include phone numbers and metadata. Treat them as sensitive: show the body only to the approving owner in the required preview, and do not paste these outputs into logs, tickets, unrelated chat, or broad channels. CLI human `send` and `status` output omit the body. MCP `send`, `get`, and `wait` return a minimal status without body, metadata, phone number, or device fields. `connect`/`disconnect` JSON, doctor output, and human output never include the raw API key, password, CLI token, or session cookie.
+> [!WARNING]
+> **Sensitive outputs:** `preview` (human and JSON), `send --json`, and `status --json` include the message body, and JSON outputs also include phone numbers and metadata. Treat them as sensitive: show the body only to the approving owner in the required preview, and do not paste these outputs into logs, tickets, unrelated chat, or broad channels. CLI human `send` and `status` output omit the body. MCP `send`, `get`, and `wait` return a minimal status without body, metadata, phone number, or device fields. `connect`/`disconnect` JSON, doctor output, and human output never include the raw API key, password, CLI token, or session cookie.
 
 ## MCP stdio server
 
